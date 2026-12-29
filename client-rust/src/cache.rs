@@ -122,6 +122,7 @@ mod tests {
                 duration: None,
                 album: None,
                 thumb: None,
+                large_thumb: None,
                 title: "Same title".into(),
                 artist: "Same artist".into(),
             })

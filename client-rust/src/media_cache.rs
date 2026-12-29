@@ -103,20 +103,20 @@ pub fn cover_file(url: &str) -> Option<PathBuf> {
     existing(&base(".cover", url)?, COVER_TYPES)
 }
 
-pub fn cover(client: &Client, url: &str) -> Option<Arc<RenderImage>> {
+pub fn cover(client: &Client, url: &str, size: u32) -> Option<Arc<RenderImage>> {
     if let Some(path) = cover_file(url) {
         let mut bytes = Vec::new();
         if File::open(&path)
             .and_then(|f| f.take(4 * 1024 * 1024).read_to_end(&mut bytes))
             .is_ok()
-            && let Some(image) = library::decode_image(&bytes, 128)
+            && let Some(image) = library::decode_image(&bytes, size)
         {
             return Some(image);
         }
         let _ = fs::remove_file(path);
     }
     let (bytes, cacheable) = library::image_bytes(client, url)?;
-    let image = library::decode_image(&bytes, 128)?;
+    let image = library::decode_image(&bytes, size)?;
     if cacheable
         && let Some(path) = base(".cover", url)
         && let Some(ext) = match image::guess_format(&bytes).ok() {

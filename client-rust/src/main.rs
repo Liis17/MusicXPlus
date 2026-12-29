@@ -521,9 +521,16 @@ impl Login {
         self.start_qr(false, cx);
     }
 
-    fn key(&mut self, event: &gpui::KeyDownEvent, cx: &mut Context<Self>) {
+    fn key(&mut self, event: &gpui::KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if matches!(self.state, State::SignedIn(_)) {
-            if event.keystroke.key == "space"
+            let key = event.keystroke.key.as_str();
+            if key == "f11" || (key == "escape" && window.is_fullscreen()) {
+                if !event.is_held {
+                    self.desktop.toggle_fullscreen(window, cx);
+                }
+                return;
+            }
+            if key == "space"
                 && event.keystroke.modifiers == Default::default()
                 && !self.desktop.editing_search()
             {
@@ -532,7 +539,19 @@ impl Login {
                 }
                 return;
             }
-            self.desktop.key(event, cx);
+            if window.is_fullscreen() {
+                let player = &self.desktop.player;
+                let command = match key {
+                    "left" => audio::Action::Seek(player.position - 5.),
+                    "right" => audio::Action::Seek(player.position + 5.),
+                    "up" => audio::Action::Volume(player.volume + 0.05),
+                    "down" => audio::Action::Volume(player.volume - 0.05),
+                    _ => return,
+                };
+                self.control(command, cx);
+            } else {
+                self.desktop.key(event, cx);
+            }
             return;
         }
         let State::Otp {
@@ -659,6 +678,15 @@ impl Login {
         };
         if let State::SignedIn(library) = &self.state {
             let theme = desktop::Theme::new(dark, accent, frame, window.viewport_size().width);
+            if window.is_fullscreen() {
+                return self.desktop.full_player(
+                    library,
+                    theme,
+                    text,
+                    window.viewport_size().height / px(1.),
+                    cx,
+                );
+            }
             return self
                 .desktop
                 .render(library, theme, self.language, message, detail, cx)
@@ -904,7 +932,7 @@ impl Render for Login {
             .size_full()
             .track_focus(&self.focus)
             .key_context("Login")
-            .on_key_down(cx.listener(|this, event, _, cx| this.key(event, cx)))
+            .on_key_down(cx.listener(Self::key))
             .on_action(cx.listener(|this, _: &Submit, _, cx| this.submit_code(cx)));
         if let Some(start) = self.theme_changed {
             let t = start.elapsed().as_secs_f32() / 0.55;

@@ -9,10 +9,9 @@ use std::{
 };
 
 const MAX_DOWNLOADS: usize = 4;
-const CAPACITY: usize = 128;
 
 #[derive(Clone, Default)]
-pub struct Covers(Rc<RefCell<Images>>);
+pub struct Covers(Rc<RefCell<Images>>, Rc<RefCell<Images>>);
 
 #[derive(Default)]
 struct Images {
@@ -24,9 +23,11 @@ struct Images {
 impl Covers {
     pub fn clear(&mut self, cx: &mut App) {
         let old = std::mem::take(self);
-        for (_, image) in old.0.borrow_mut().ready.drain(..) {
-            if let Some(image) = image {
-                cx.drop_image(image, None);
+        for cache in [old.0, old.1] {
+            for (_, image) in cache.borrow_mut().ready.drain(..) {
+                if let Some(image) = image {
+                    cx.drop_image(image, None);
+                }
             }
         }
     }
@@ -38,7 +39,29 @@ impl Covers {
         view: &WeakEntity<Login>,
         cx: &mut App,
     ) -> Option<Arc<RenderImage>> {
-        let mut images = self.0.borrow_mut();
+        self.load(url, client, view, cx, false)
+    }
+
+    pub fn large(
+        &self,
+        url: &str,
+        client: &Client,
+        view: &WeakEntity<Login>,
+        cx: &mut App,
+    ) -> Option<Arc<RenderImage>> {
+        self.load(url, client, view, cx, true)
+    }
+
+    fn load(
+        &self,
+        url: &str,
+        client: &Client,
+        view: &WeakEntity<Login>,
+        cx: &mut App,
+        large: bool,
+    ) -> Option<Arc<RenderImage>> {
+        let bucket = if large { &self.1 } else { &self.0 };
+        let mut images = bucket.borrow_mut();
         if let Some(index) = images.ready.iter().position(|(key, _)| key == url) {
             let entry = images.ready.remove(index)?;
             let image = entry.1.clone();
@@ -49,13 +72,13 @@ impl Covers {
         if images.pending.len() >= MAX_DOWNLOADS || !images.pending.insert(url.to_owned()) {
             return None;
         }
-        let cache = Rc::downgrade(&self.0);
+        let cache = Rc::downgrade(bucket);
         let view = view.clone();
         let url = url.to_owned();
         let client = client.clone();
         cx.spawn(async move |cx| {
             let (url, image) = smol::unblock(move || {
-                let image = media_cache::cover(&client, &url);
+                let image = media_cache::cover(&client, &url, if large { 600 } else { 160 });
                 (url, image)
             })
             .await;
@@ -75,7 +98,8 @@ impl Covers {
                     this.sync_player_cover(cx);
                 }
                 images.ready.push_front((url, image));
-                if images.ready.len() > CAPACITY
+                let capacity = if large { 2 } else { 128 };
+                if images.ready.len() > capacity
                     && let Some((_, Some(old))) = images.ready.pop_back()
                 {
                     cx.drop_image(old, None);

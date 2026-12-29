@@ -89,6 +89,8 @@ pub struct Track {
     pub restricted: bool,
     #[serde(default, deserialize_with = "thumbnail")]
     pub thumb: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub large_thumb: Option<String>,
     pub id: Option<i64>,
     pub owner_id: Option<i64>,
     pub duration: Option<u32>,
@@ -131,6 +133,14 @@ impl Track {
             .as_ref()
             .and_then(|a| a.thumb.as_deref())
             .or(self.thumb.as_deref())
+    }
+
+    pub fn cover_name(&self) -> &str {
+        self.album
+            .as_ref()
+            .and_then(|a| a.title.as_deref())
+            .filter(|title| !title.is_empty())
+            .unwrap_or(&self.artist)
     }
 }
 
@@ -617,6 +627,16 @@ fn parse_page<T>(
 
 fn parse_track(item: serde_json::Value) -> Result<Track, Error> {
     let sources = crate::media_cache::sources(&item);
+    let large_thumb = [item.pointer("/album/thumb"), item.get("thumb")]
+        .into_iter()
+        .flatten()
+        .find_map(|photo| {
+            ["photo_600", "photo_1200", "photo_300", "photo_270"]
+                .into_iter()
+                .filter_map(|key| photo.get(key)?.as_str())
+                .find(|url| cdn_url(url).is_some())
+                .map(str::to_owned)
+        });
     let restriction = &item["content_restricted"];
     let restricted = sources.is_empty()
         && (restriction.is_object()
@@ -625,6 +645,7 @@ fn parse_track(item: serde_json::Value) -> Result<Track, Error> {
             || restriction.as_str().is_some_and(|s| !s.is_empty()));
     let mut track: Track = serde_json::from_value(item).map_err(|_| Error::InvalidResponse)?;
     track.sources = sources;
+    track.large_thumb = large_thumb;
     track.restricted = restricted;
     Ok(track)
 }
@@ -991,6 +1012,23 @@ mod tests {
         let cached: Vec<Track> = serde_json::from_str(&json).unwrap();
         assert!(cached[0].sources.is_empty());
         assert!(same_tracks(&tracks, &cached));
+    }
+
+    #[test]
+    fn full_player_can_use_a_large_image_without_loading_it_for_every_row() {
+        let track = parse_track(json!({"artist":"A","title":"X","album":{"thumb":{
+            "photo_135":"https://a.userapi.com/row.jpg",
+            "photo_600":"https://a.userapi.com/large.jpg"
+        }}}))
+        .unwrap();
+        assert_eq!(track.artwork(), Some("https://a.userapi.com/row.jpg"));
+        let cached: Track = serde_json::from_value(serde_json::to_value(&track).unwrap()).unwrap();
+        assert_eq!(
+            cached.large_thumb.as_deref(),
+            Some("https://a.userapi.com/large.jpg")
+        );
+        let old: Track = serde_json::from_value(json!({"artist":"A","title":"X"})).unwrap();
+        assert!(old.large_thumb.is_none());
     }
 
     #[test]

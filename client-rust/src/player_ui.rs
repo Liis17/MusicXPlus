@@ -1,4 +1,7 @@
 use super::*;
+
+#[path = "full_player.rs"]
+mod full_player;
 use crate::{
     State,
     player::{Failure, Phase},
@@ -228,7 +231,13 @@ fn button(
         .flex_shrink_0()
         .items_center()
         .justify_center()
-        .size(px(if t.small { 32. } else { 36. }))
+        .size(px(if t.stage {
+            46.
+        } else if t.small {
+            32.
+        } else {
+            36.
+        }))
         .rounded(px(5.))
         .when(active, |d| {
             d.text_color(t.accent).bg(t.accent.opacity(0.12))
@@ -237,7 +246,7 @@ fn button(
             d.cursor_pointer().hover(move |d| d.bg(t.hover))
         })
         .when(!enabled, |d| d.opacity(0.38))
-        .child(icon(glyph, 17.))
+        .child(icon(glyph, if t.stage { 21. } else { 17. }))
 }
 
 impl Desktop {
@@ -247,17 +256,8 @@ impl Desktop {
         }
     }
 
-    pub(super) fn mini_player(
-        &self,
-        lib: &Library,
-        t: Theme,
-        s: &Strings,
-        cx: &mut Context<Login>,
-    ) -> Div {
+    fn timeline(&self, t: Theme, cx: &Context<Login>) -> Div {
         let p = &self.player;
-        let q = &p.queue;
-        let current = q.current();
-        let available = current.is_some() || lib.tracks.as_ref().is_ok_and(|list| !list.is_empty());
         let can_seek = matches!(p.phase, Phase::Playing | Phase::Paused) && p.duration > 0.;
         let progress = match self.sliders.drag {
             Some((Slider::Position, fraction)) => fraction,
@@ -273,7 +273,7 @@ impl Desktop {
                 .text_color(t.muted)
                 .child(timestamp(seconds))
         };
-        let timeline = div()
+        div()
             .flex()
             .items_center()
             .flex_1()
@@ -283,13 +283,19 @@ impl Desktop {
                 self.sliders
                     .render(Slider::Position, progress, can_seek, t, cx),
             )
-            .child(time(p.duration));
+            .child(time(p.duration))
+    }
+
+    fn volume(&self, t: Theme, cx: &Context<Login>) -> Div {
+        let p = &self.player;
         let muted = p.volume == 0.;
-        let volume = div()
+        div()
             .flex()
             .items_center()
             .flex_shrink_0()
-            .w(px(if t.small {
+            .w(px(if t.stage {
+                186.
+            } else if t.small {
                 96.
             } else if t.narrow {
                 129.
@@ -313,10 +319,123 @@ impl Desktop {
                     app.control(Action::Volume(v), cx);
                 })),
             )
-            .child(self.sliders.render(Slider::Volume, p.volume, true, t, cx));
+            .child(self.sliders.render(Slider::Volume, p.volume, true, t, cx))
+    }
+
+    fn track_detail(&self, track: &Track, t: Theme, s: &Strings) -> gpui::AnyElement {
+        match self.player.phase {
+            Phase::Loading => t.label(s.loading_track),
+            Phase::Unavailable(failure) => playback_error(t, s, failure),
+            Phase::DeviceError => t.label(s.device_error),
+            _ => div()
+                .truncate()
+                .child(track.artist.clone())
+                .into_any_element(),
+        }
+    }
+
+    fn transport(&self, t: Theme, lib: &Library, cx: &Context<Login>) -> Div {
+        let p = &self.player;
+        let q = &p.queue;
+        let current = q.current();
+        let available = current.is_some()
+            || self
+                .current_list(lib)
+                .is_some_and(|(list, _)| !list.is_empty());
+        let shuffled = q.shuffled;
+        let queue_page = self.nav.page == Page::Queue && !t.stage;
+        div()
+            .flex()
+            .items_center()
+            .justify_center()
+            .flex_shrink_0()
+            .gap(px(if t.stage {
+                16.
+            } else if t.small {
+                2.
+            } else {
+                10.
+            }))
+            .child(
+                button("shuffle", "\u{e8b1}", t, available, shuffled).when(available, |b| {
+                    b.on_click(
+                        cx.listener(move |a, _, _, cx| a.control(Action::Shuffle(!shuffled), cx)),
+                    )
+                }),
+            )
+            .child(
+                button("previous", "\u{e892}", t, current.is_some(), false)
+                    .on_click(cx.listener(|a, _, _, cx| a.control(Action::Previous, cx))),
+            )
+            .child(
+                div()
+                    .id("play-pause")
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded_full()
+                    .size(px(if t.stage {
+                        64.
+                    } else if t.small {
+                        38.
+                    } else {
+                        44.
+                    }))
+                    .bg(t.accent)
+                    .text_color(rgb(if t.dark { 0x101010 } else { 0xffffff }))
+                    .when(available, |d| {
+                        d.cursor_pointer()
+                            .hover(move |d| d.bg(t.accent.opacity(0.88)))
+                            .on_click(cx.listener(|a, _, _, cx| a.control(Action::Toggle, cx)))
+                    })
+                    .when(!available, |d| d.opacity(0.4))
+                    .child(icon(
+                        if p.playing() { "\u{e769}" } else { "\u{e768}" },
+                        if t.stage { 27. } else { 20. },
+                    )),
+            )
+            .child(
+                button("next", "\u{e893}", t, q.has_next(), false)
+                    .on_click(cx.listener(|a, _, _, cx| a.control(Action::Next, cx))),
+            )
+            .child(
+                button("queue", "\u{e8fd}", t, true, queue_page).on_click(cx.listener(
+                    |a, _, window, cx| {
+                        if window.is_fullscreen() {
+                            a.desktop.toggle_fullscreen(window, cx);
+                            a.desktop.navigate(Page::Queue);
+                        } else {
+                            a.desktop.toggle_queue();
+                        }
+                        cx.notify();
+                    },
+                )),
+            )
+    }
+
+    pub(super) fn mini_player(
+        &self,
+        lib: &Library,
+        t: Theme,
+        s: &Strings,
+        cx: &mut Context<Login>,
+    ) -> Div {
+        let p = &self.player;
+        let q = &p.queue;
+        let current = q.current();
+        let timeline = self.timeline(t, cx);
+        let transport = self.transport(t, lib, cx);
+        let volume = self.volume(t, cx);
+        let expand = button("enter-fullscreen", "\u{e740}", t, true, false)
+            .on_click(cx.listener(|a, _, w, cx| a.desktop.toggle_fullscreen(w, cx)));
         let side = gpui::relative(if t.narrow { 0.25 } else { 0.28 });
         let art_size = px(if t.small { 40. } else { 56. });
         let info = div()
+            .id("open-player")
+            .when(current.is_some(), |d| {
+                d.cursor_pointer()
+                    .on_click(cx.listener(|a, _, w, cx| a.desktop.toggle_fullscreen(w, cx)))
+            })
             .flex()
             .items_center()
             .min_w_0()
@@ -334,9 +453,7 @@ impl Desktop {
                         .rounded(px(6.))
                         .into_any_element()
                 } else {
-                    cover(&track.artist, false)
-                        .size(art_size)
-                        .into_any_element()
+                    cover_at(track.cover_name(), false, art_size / px(1.)).into_any_element()
                 }
             } else {
                 div()
@@ -352,15 +469,7 @@ impl Desktop {
                     .into_any_element()
             })
             .child(if let Some(track) = current {
-                let detail = match p.phase {
-                    Phase::Loading => t.label(s.loading_track),
-                    Phase::Unavailable(failure) => playback_error(t, s, failure),
-                    Phase::DeviceError => t.label(s.device_error),
-                    _ => div()
-                        .truncate()
-                        .child(track.artist.clone())
-                        .into_any_element(),
-                };
+                let detail = self.track_detail(track, t, s);
                 div()
                     .flex_1()
                     .min_w_0()
@@ -383,55 +492,6 @@ impl Desktop {
                     .text_color(t.muted)
                     .child(t.label(s.select_track))
             });
-        let shuffled = q.shuffled;
-        let queue_page = self.nav.page == Page::Queue;
-        let transport = div()
-            .flex()
-            .items_center()
-            .justify_center()
-            .flex_shrink_0()
-            .gap(px(if t.small { 2. } else { 10. }))
-            .child(
-                button("shuffle", "\u{e8b1}", t, available, shuffled).when(available, |b| {
-                    b.on_click(
-                        cx.listener(move |a, _, _, cx| a.control(Action::Shuffle(!shuffled), cx)),
-                    )
-                }),
-            )
-            .child(
-                button("previous", "\u{e892}", t, current.is_some(), false)
-                    .on_click(cx.listener(|a, _, _, cx| a.control(Action::Previous, cx))),
-            )
-            .child(
-                div()
-                    .id("play-pause")
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded_full()
-                    .size(px(if t.small { 38. } else { 44. }))
-                    .bg(t.accent)
-                    .text_color(rgb(if t.dark { 0x101010 } else { 0xffffff }))
-                    .when(available, |d| {
-                        d.cursor_pointer()
-                            .hover(move |d| d.bg(t.accent.opacity(0.88)))
-                            .on_click(cx.listener(|a, _, _, cx| a.control(Action::Toggle, cx)))
-                    })
-                    .when(!available, |d| d.opacity(0.4))
-                    .child(icon(if p.playing() { "\u{e769}" } else { "\u{e768}" }, 20.)),
-            )
-            .child(
-                button("next", "\u{e893}", t, q.has_next(), false)
-                    .on_click(cx.listener(|a, _, _, cx| a.control(Action::Next, cx))),
-            )
-            .child(
-                button("queue", "\u{e8fd}", t, true, queue_page).on_click(cx.listener(
-                    |a, _, _, cx| {
-                        a.desktop.toggle_queue();
-                        cx.notify();
-                    },
-                )),
-            );
         let bar = div()
             .flex()
             .flex_shrink_0()
@@ -456,7 +516,8 @@ impl Desktop {
                         .items_center()
                         .gap(px(8.))
                         .child(timeline)
-                        .child(volume),
+                        .child(volume)
+                        .child(expand),
                 )
         } else {
             bar.items_center()
@@ -477,7 +538,8 @@ impl Desktop {
                         .flex_shrink_0()
                         .flex()
                         .justify_end()
-                        .child(volume),
+                        .child(volume)
+                        .child(expand),
                 )
         }
     }

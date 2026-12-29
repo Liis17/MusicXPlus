@@ -90,6 +90,16 @@ impl Drop for Player {
 }
 
 impl Player {
+    pub fn large_artwork(&self) -> Option<&str> {
+        let track = self.queue.current()?;
+        let refreshed = matching_track(&self.page, track);
+        refreshed
+            .and_then(|t| t.large_thumb.as_deref())
+            .or(track.large_thumb.as_deref())
+            .or_else(|| refreshed.and_then(Track::artwork))
+            .or_else(|| track.artwork())
+    }
+
     fn ensure_engine(&mut self, cx: &mut Context<Login>) -> windows::core::Result<()> {
         if self.engine.is_some() {
             return Ok(());

@@ -298,6 +298,7 @@ pub struct Theme {
     ink: Rgba,
     frame: Option<scramble::Frame>,
     width: f32,
+    stage: bool,
     narrow: bool,
     small: bool,
     dark: bool,
@@ -308,6 +309,7 @@ impl Theme {
             accent,
             frame,
             width: width / px(1.),
+            stage: false,
             dark,
             narrow: width < px(860.),
             small: width < px(660.),
@@ -640,9 +642,27 @@ impl Desktop {
             } else {
                 self.settings(lib, t, lang, cx).into_any_element()
             });
+        self.surface(t, cx)
+            .pt(px(crate::DESKTOP_TITLE_HEIGHT))
+            .child(
+                div().flex().flex_1().min_h_0().child(side).child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .rounded_tl(px(10.))
+                        .bg(rgba(if t.dark { 0xffffff06 } else { 0xffffff55 }))
+                        .child(content),
+                ),
+            )
+            .child(self.mini_player(lib, t, s, cx))
+    }
+
+    fn surface(&self, t: Theme, cx: &mut Context<Login>) -> Div {
         div()
             .size_full()
-            .pt(px(crate::DESKTOP_TITLE_HEIGHT))
             .flex()
             .flex_col()
             .font_family("Segoe UI")
@@ -678,20 +698,15 @@ impl Desktop {
                     a.drag_slider(e.position.x, true, cx);
                 }),
             )
-            .child(
-                div().flex().flex_1().min_h_0().child(side).child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .flex_1()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .rounded_tl(px(10.))
-                        .bg(rgba(if t.dark { 0xffffff06 } else { 0xffffff55 }))
-                        .child(content),
-                ),
-            )
-            .child(self.mini_player(lib, t, s, cx))
+    }
+
+    pub fn toggle_fullscreen(&mut self, window: &gpui::Window, cx: &mut Context<Login>) {
+        self.nav.end_drag();
+        self.nav.search.active = false;
+        self.nav.language_menu = false;
+        self.sliders = Default::default();
+        window.toggle_fullscreen();
+        cx.notify();
     }
 
     pub fn title_menu(&self, t: Theme, cx: &mut Context<Login>) -> Div {
@@ -1116,10 +1131,6 @@ fn scroll_row(i: usize, weak: &gpui::WeakEntity<Login>, smooth: bool) -> gpui::S
     })
 }
 
-fn cover(name: &str, artist: bool) -> Div {
-    cover_at(name, artist, 38.)
-}
-
 fn cover_at(name: &str, artist: bool, side: f32) -> Div {
     let scale = side / 38.;
     let colors = [
@@ -1488,13 +1499,11 @@ impl Desktop {
                                     .rounded(px(5.)),
                             );
                         } else {
-                            let name = if album.is_empty() {
-                                &track.artist
-                            } else {
-                                album
-                            };
-                            line =
-                                line.child(cover(name, false).when(compact, |d| d.size(px(30.))));
+                            line = line.child(cover_at(
+                                track.cover_name(),
+                                false,
+                                if compact { 30. } else { 38. },
+                            ));
                         }
 
                         line = line.child(
