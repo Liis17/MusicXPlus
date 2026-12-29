@@ -254,7 +254,9 @@ impl Login {
                     };
                     lib.append_page(result);
                     if let Ok(tracks) = &lib.tracks {
-                        this.desktop.player.extend_queue(tracks);
+                        this.desktop
+                            .player
+                            .extend_queue(&library::TrackSource::Library, tracks);
                     }
                     Self::save_library(lib, cx);
                     cx.notify();

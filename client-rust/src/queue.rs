@@ -1,4 +1,4 @@
-use crate::library::Track;
+use crate::library::{Track, TrackSource};
 use std::sync::Arc;
 
 // Keep a snapshot of the list the listener picked. Searching or changing tabs
@@ -9,6 +9,7 @@ pub struct Queue {
     pub order: Vec<usize>,
     pub cursor: usize,
     pub shuffled: bool,
+    pub source: TrackSource,
     follow_pages: bool,
 }
 
@@ -16,11 +17,13 @@ impl Queue {
     pub fn start(
         &mut self,
         tracks: Arc<Vec<Track>>,
+        source: TrackSource,
         indices: Vec<usize>,
         cursor: usize,
         follow_pages: bool,
     ) {
         self.tracks = tracks;
+        self.source = source;
         self.order = indices;
         self.cursor = cursor;
         self.follow_pages = follow_pages;
@@ -68,8 +71,8 @@ impl Queue {
         }
     }
 
-    pub fn extend(&mut self, tracks: &Arc<Vec<Track>>) {
-        if !self.follow_pages || tracks.len() <= self.tracks.len() {
+    pub fn extend(&mut self, source: &TrackSource, tracks: &Arc<Vec<Track>>) {
+        if !self.follow_pages || source != &self.source || tracks.len() <= self.tracks.len() {
             return;
         }
         self.order.extend(self.tracks.len()..tracks.len());
@@ -97,12 +100,18 @@ mod tests {
     #[test]
     fn shuffle_preserves_selected_occurrence_and_restores_filtered_order() {
         let mut q = Queue::default();
-        q.start(tracks(10), vec![0, 2, 4, 7, 9], 2, false);
+        q.start(
+            tracks(10),
+            TrackSource::Library,
+            vec![0, 2, 4, 7, 9],
+            2,
+            false,
+        );
         q.shuffle(true);
         assert_eq!(q.order[0], 4);
         assert!(q.select(3));
         let current = q.order[3];
-        q.extend(&tracks(20));
+        q.extend(&TrackSource::Library, &tracks(20));
         q.shuffle(false);
         assert_eq!(q.order, [0, 2, 4, 7, 9]);
         assert_eq!(q.order[q.cursor], current);
@@ -114,14 +123,16 @@ mod tests {
     fn pagination_only_shuffles_the_unplayed_tail() {
         let mut q = Queue::default();
         q.shuffle(true);
-        q.start(tracks(4), (0..4).collect(), 3, true);
+        q.start(tracks(4), TrackSource::Library, (0..4).collect(), 3, true);
         assert_eq!(q.order[0], 3);
         q.select(2);
         let heard = q.order[..3].to_owned();
-        q.extend(&tracks(12));
+        q.extend(&TrackSource::Similar(1, 99), &tracks(16));
+        assert_eq!(q.order.len(), 4);
+        q.extend(&TrackSource::Library, &tracks(12));
         assert_eq!(&q.order[..3], heard);
         q.detach();
-        q.extend(&tracks(15));
+        q.extend(&TrackSource::Library, &tracks(15));
         q.shuffle(false);
         assert_eq!(q.order, (0..12).collect::<Vec<_>>());
     }

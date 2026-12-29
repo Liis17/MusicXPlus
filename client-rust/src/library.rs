@@ -14,6 +14,7 @@ use std::{
 };
 
 pub const PAGE_SIZE: usize = 250;
+const PLAYLISTS_PER_PAGE: usize = 100;
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Refresh {
@@ -40,6 +41,43 @@ pub struct Album {
     pub title: Option<String>,
     pub id: Option<i64>,
     pub owner_id: Option<i64>,
+    #[serde(skip_serializing)]
+    pub access_key: Option<String>,
+}
+
+#[derive(Clone, Deserialize, PartialEq, Eq)]
+pub struct PlaylistId {
+    pub owner_id: i64,
+    pub id: i64,
+    pub access_key: Option<String>,
+}
+
+impl Album {
+    pub fn playlist_id(&self) -> Option<PlaylistId> {
+        Some(PlaylistId {
+            owner_id: self.owner_id?,
+            id: self.id?,
+            access_key: self.access_key.clone(),
+        })
+    }
+}
+
+#[derive(Clone, Deserialize)]
+pub struct Playlist {
+    #[serde(flatten)]
+    pub key: PlaylistId,
+    pub title: String,
+    pub count: Option<usize>,
+    #[serde(default, deserialize_with = "thumbnail")]
+    pub photo: Option<String>,
+}
+
+#[derive(Default, Clone, PartialEq, Eq)]
+pub enum TrackSource {
+    #[default]
+    Library,
+    Playlist(PlaylistId),
+    Similar(i64, i64),
 }
 
 #[derive(Deserialize, Serialize, Clone, PartialEq)]
@@ -234,9 +272,12 @@ impl VerifiedProfile {
 }
 
 #[derive(Clone, Copy)]
-enum Method {
+enum Method<'a> {
     Profile(Option<u64>),
     Tracks(u64, usize),
+    Playlists(u64, usize),
+    Playlist(&'a PlaylistId, usize),
+    Similar(i64, i64, usize),
 }
 
 fn collection(
@@ -293,25 +334,21 @@ impl Library {
         + 'static
         + use<>,
     > {
-        Some(self.page_request(lang, self.next?))
+        Some(self.page_request(lang, TrackSource::Library, self.next?))
     }
 
     pub fn page_request(
         &self,
         lang: &'static str,
+        source: TrackSource,
         offset: usize,
     ) -> impl Fn(&crate::auth::Session) -> Result<Arc<Vec<Track>>, Error> + Clone + Send + 'static + use<>
     {
-        let method = Method::Tracks(self.user_id, offset);
+        let user = self.user_id;
         let client = self.client.clone();
         move |session: &crate::auth::Session| {
-            parse_tracks(request(
-                &client,
-                &session.access_token,
-                session.device_id.as_deref(),
-                lang,
-                method,
-            )?)
+            track_page(&client, session, lang, user, &source, offset)
+                .map(|(items, _)| Arc::new(items))
         }
     }
 
@@ -358,7 +395,7 @@ fn build_request(
     token: &str,
     device_id: Option<&str>,
     lang: &str,
-    method: Method,
+    method: Method<'_>,
 ) -> Result<Request, Error> {
     let mut params = vec![
         ("access_token", token.to_owned()),
@@ -387,6 +424,34 @@ fn build_request(
             ]);
             "https://api.vk.ru/method/audio.get"
         }
+        Method::Playlists(owner, offset) => {
+            params.extend([
+                ("owner_id", owner.to_string()),
+                ("offset", offset.to_string()),
+                ("count", PLAYLISTS_PER_PAGE.to_string()),
+            ]);
+            "https://api.vk.ru/method/audio.getPlaylists"
+        }
+        Method::Playlist(key, offset) => {
+            params.extend([
+                ("owner_id", key.owner_id.to_string()),
+                ("playlist_id", key.id.to_string()),
+                ("offset", offset.to_string()),
+                ("count", PAGE_SIZE.to_string()),
+            ]);
+            if let Some(key) = key.access_key.as_ref().filter(|v| !v.is_empty()) {
+                params.push(("access_key", key.clone()));
+            }
+            "https://api.vk.ru/method/audio.get"
+        }
+        Method::Similar(owner, id, offset) => {
+            params.extend([
+                ("target_audio", format!("{owner}_{id}")),
+                ("offset", offset.to_string()),
+                ("count", PAGE_SIZE.to_string()),
+            ]);
+            "https://api.vk.ru/method/audio.getRecommendations"
+        }
     };
     crate::auth::api_headers(client.post(url))
         .form(&params)
@@ -399,7 +464,7 @@ fn request(
     token: &str,
     device_id: Option<&str>,
     lang: &str,
-    method: Method,
+    method: Method<'_>,
 ) -> Result<serde_json::Value, Error> {
     let result = client
         .execute(build_request(client, token, device_id, lang, method)?)
@@ -526,29 +591,88 @@ pub fn decode_image(bytes: &[u8], size: u32) -> Option<Arc<RenderImage>> {
     Some(Arc::new(RenderImage::new([Frame::new(pixels)])))
 }
 
-fn parse_tracks(body: serde_json::Value) -> Result<Arc<Vec<Track>>, Error> {
-    let items = response(body)?
+pub type Page<T> = (Vec<T>, Option<usize>);
+
+fn parse_page<T>(
+    body: serde_json::Value,
+    offset: usize,
+    limit: usize,
+    parse: impl Fn(serde_json::Value) -> Result<T, Error>,
+) -> Result<Page<T>, Error> {
+    let mut response = response(body)?;
+    let total = response.get("count").and_then(serde_json::Value::as_u64);
+    let items = response
         .get_mut("items")
         .ok_or(Error::InvalidResponse)?
         .take();
     let serde_json::Value::Array(items) = items else {
         return Err(Error::InvalidResponse);
     };
-    let mut tracks = Vec::with_capacity(items.len());
-    for item in items {
-        let sources = crate::media_cache::sources(&item);
-        let restriction = &item["content_restricted"];
-        let restricted = sources.is_empty()
-            && (restriction.is_object()
-                || restriction == true
-                || restriction == 1
-                || restriction.as_str().is_some_and(|s| !s.is_empty()));
-        let mut track: Track = serde_json::from_value(item).map_err(|_| Error::InvalidResponse)?;
-        track.sources = sources;
-        track.restricted = restricted;
-        tracks.push(track);
-    }
-    Ok(Arc::new(tracks))
+    let end = offset + items.len();
+    let more =
+        !items.is_empty() && total.map_or(items.len() >= limit, |count| end < count as usize);
+    let rows = items.into_iter().map(parse).collect::<Result<_, _>>()?;
+    Ok((rows, more.then_some(end)))
+}
+
+fn parse_track(item: serde_json::Value) -> Result<Track, Error> {
+    let sources = crate::media_cache::sources(&item);
+    let restriction = &item["content_restricted"];
+    let restricted = sources.is_empty()
+        && (restriction.is_object()
+            || restriction == true
+            || restriction == 1
+            || restriction.as_str().is_some_and(|s| !s.is_empty()));
+    let mut track: Track = serde_json::from_value(item).map_err(|_| Error::InvalidResponse)?;
+    track.sources = sources;
+    track.restricted = restricted;
+    Ok(track)
+}
+
+fn parse_tracks(body: serde_json::Value) -> Result<Arc<Vec<Track>>, Error> {
+    parse_page(body, 0, PAGE_SIZE, parse_track).map(|(items, _)| Arc::new(items))
+}
+
+pub fn track_page(
+    client: &Client,
+    session: &crate::auth::Session,
+    lang: &str,
+    user: u64,
+    source: &TrackSource,
+    offset: usize,
+) -> Result<Page<Track>, Error> {
+    let method = match source {
+        TrackSource::Library => Method::Tracks(user, offset),
+        TrackSource::Playlist(key) => Method::Playlist(key, offset),
+        TrackSource::Similar(owner, id) => Method::Similar(*owner, *id, offset),
+    };
+    let body = request(
+        client,
+        &session.access_token,
+        session.device_id.as_deref(),
+        lang,
+        method,
+    )?;
+    parse_page(body, offset, PAGE_SIZE, parse_track)
+}
+
+pub fn playlist_page(
+    client: &Client,
+    session: &crate::auth::Session,
+    lang: &str,
+    user: u64,
+    offset: usize,
+) -> Result<Page<Playlist>, Error> {
+    let body = request(
+        client,
+        &session.access_token,
+        session.device_id.as_deref(),
+        lang,
+        Method::Playlists(user, offset),
+    )?;
+    parse_page(body, offset, PLAYLISTS_PER_PAGE, |item| {
+        serde_json::from_value(item).map_err(|_| Error::InvalidResponse)
+    })
 }
 
 #[cfg(test)]
@@ -689,6 +813,11 @@ mod tests {
     fn token_is_only_in_the_form_body_for_vk_methods() {
         let client = Client::new();
         let token = "synthetic-token+value=";
+        let key = PlaylistId {
+            owner_id: -27,
+            id: 18,
+            access_key: Some("test+key".into()),
+        };
         for (method, path, params) in [
             (
                 Method::Profile(Some(42)),
@@ -699,6 +828,21 @@ mod tests {
                 Method::Tracks(42, 0),
                 "audio.get",
                 "owner_id=42&offset=0&count=250",
+            ),
+            (
+                Method::Playlists(42, 100),
+                "audio.getPlaylists",
+                "owner_id=42&offset=100&count=100",
+            ),
+            (
+                Method::Playlist(&key, 250),
+                "audio.get",
+                "owner_id=-27&playlist_id=18&offset=250&count=250&access_key=test%2Bkey",
+            ),
+            (
+                Method::Similar(-27, 18, 0),
+                "audio.getRecommendations",
+                "target_audio=-27_18&offset=0&count=250",
             ),
         ] {
             let req = build_request(&client, token, Some("device"), "en", method).unwrap();
@@ -726,6 +870,37 @@ mod tests {
                 .as_bytes()
             );
         }
+    }
+
+    #[test]
+    fn playlists_preserve_their_owners_and_album_keys_stay_out_of_sqlite() {
+        let body = json!({"response":{"count":108,"items":[
+            {"owner_id":-4,"id":10,"title":"One","count":22,"access_key":"in-memory",
+             "photo":{"photo_270":"https://a.userapi.com/cover.jpg"}},
+            {"owner_id":3,"id":10,"title":"Two"}
+        ]}});
+        let (items, next) = parse_page(body, 100, PLAYLISTS_PER_PAGE, |v| {
+            serde_json::from_value::<Playlist>(v).map_err(|_| Error::InvalidResponse)
+        })
+        .unwrap();
+        assert_eq!(next, Some(102));
+        assert_eq!(
+            items[0].photo.as_deref(),
+            Some("https://a.userapi.com/cover.jpg")
+        );
+        assert_ne!(items[0].key.owner_id, items[1].key.owner_id);
+        assert_eq!(items[0].count, Some(22));
+        assert_eq!(items[1].title, "Two");
+        let album: Album =
+            serde_json::from_value(json!({"owner_id":-4,"id":10,"access_key":"in-memory"}))
+                .unwrap();
+        assert!(album.playlist_id().as_ref() == Some(&items[0].key));
+        assert!(!serde_json::to_string(&album).unwrap().contains("in-memory"));
+        let empty = json!({"response":{"count":108,"items":[]}});
+        assert_eq!(
+            parse_page(empty, 102, PAGE_SIZE, parse_track).unwrap().1,
+            None
+        );
     }
 
     #[test]

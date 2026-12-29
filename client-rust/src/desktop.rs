@@ -2,13 +2,17 @@ use crate::{
     Language, Login,
     audio::Action,
     i18n::Strings,
-    library::{self, Library, Track},
+    library::{self, Library, Track, TrackSource},
     scramble, tray,
 };
 use gpui::{Context, Div, FontWeight, Pixels, Rgba, div, prelude::*, px, rgb, rgba};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fs, path::PathBuf, time::Instant};
 
+#[path = "catalog.rs"]
+mod catalog;
+#[path = "collection_grid.rs"]
+mod collection_grid;
 #[path = "player_ui.rs"]
 mod player_ui;
 
@@ -16,6 +20,7 @@ mod player_ui;
 enum Page {
     #[default]
     Music,
+    ForYou,
     Queue,
     Profile,
     Settings,
@@ -24,8 +29,9 @@ enum Page {
 enum Tab {
     #[default]
     Tracks,
-    Artists,
+    Playlists,
     Albums,
+    Artists,
 }
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -68,6 +74,7 @@ struct Navigation {
     page: Page,
     tab: Tab,
     group: Option<(String, String)>,
+    before_group: Option<(crate::search::Search, crate::scroll::Scroll)>,
     search: crate::search::Search,
     page_entry: Transition,
     tab_entry: Transition,
@@ -86,6 +93,7 @@ pub struct Desktop {
     pub player: crate::player::Player,
     sliders: player_ui::Sliders,
     nav: Navigation,
+    catalog: catalog::Catalog,
     before_queue: Option<Navigation>,
     collapse: Transition,
     prefs: Preferences,
@@ -137,6 +145,7 @@ impl Desktop {
         self.player = Default::default();
         self.sliders = Default::default();
         self.nav = Navigation::default();
+        self.catalog = Default::default();
         self.before_queue = None;
         self.collapse = Transition::default();
         self.account = 0;
@@ -161,12 +170,11 @@ impl Desktop {
             self.nav.search.active = false;
             self.nav.language_menu = false;
             self.before_queue = Some(std::mem::replace(&mut self.nav, next));
+        } else if let Some(saved) = self.before_queue.take().filter(|n| n.page == page) {
+            self.nav = saved;
         } else {
-            self.nav = self
-                .before_queue
-                .take()
-                .filter(|n| n.page == page)
-                .unwrap_or(next);
+            self.catalog.close_selection();
+            self.nav = next;
         }
         self.nav.page_entry.begin(1., 0., animate);
         self.reveal_queue_track();
@@ -191,6 +199,7 @@ impl Desktop {
     }
 
     fn select_tab(&mut self, tab: Tab) {
+        self.close_group();
         let animate = self.animations();
         let nav = &mut self.nav;
         if tab != nav.tab {
@@ -205,6 +214,15 @@ impl Desktop {
         nav.scroll = Default::default();
         nav.group = None;
         nav.search.active = false;
+    }
+
+    fn close_group(&mut self) {
+        if let Some((search, scroll)) = self.nav.before_group.take() {
+            self.nav.search = search;
+            self.nav.scroll = scroll;
+        }
+        self.nav.group = None;
+        self.catalog.close_selection();
     }
 
     fn toggle_sidebar(&mut self) {
@@ -225,23 +243,27 @@ impl Desktop {
         let n = &mut self.nav;
         let k = &event.keystroke;
         let old = n.search.text.clone();
-        let grouped = n.group.is_some();
         if k.key == "escape" {
             if n.language_menu {
                 n.language_menu = false;
             } else if n.search.active || !n.search.text.is_empty() {
                 n.search = Default::default();
-            } else {
-                n.group = None;
+            } else if n.group.is_some() {
+                self.close_group();
+                cx.notify();
+                return;
             }
-        } else if k.modifiers.control && k.key == "f" && n.page == Page::Music {
+        } else if k.modifiers.control
+            && k.key == "f"
+            && matches!(n.page, Page::Music | Page::ForYou)
+        {
             n.search.select_all();
         } else if n.search.active {
             n.search.key(event, cx);
         } else {
             return;
         }
-        if n.search.text != old || grouped != n.group.is_some() {
+        if n.search.text != old {
             n.scroll = Default::default();
         }
         cx.notify();
@@ -275,6 +297,7 @@ pub struct Theme {
     edge: Rgba,
     ink: Rgba,
     frame: Option<scramble::Frame>,
+    width: f32,
     narrow: bool,
     small: bool,
     dark: bool,
@@ -284,6 +307,7 @@ impl Theme {
         Self {
             accent,
             frame,
+            width: width / px(1.),
             dark,
             narrow: width < px(860.),
             small: width < px(660.),
@@ -342,6 +366,14 @@ fn avatar(lib: &Library, t: Theme, size: f32) -> gpui::AnyElement {
 }
 
 impl Desktop {
+    fn sidebar_width(&self, t: Theme) -> f32 {
+        if t.narrow {
+            64.
+        } else {
+            64. + 184. * (1. - self.collapse.value)
+        }
+    }
+
     pub fn render(
         &self,
         lib: &Library,
@@ -352,11 +384,8 @@ impl Desktop {
         cx: &mut Context<Login>,
     ) -> Div {
         let s = lang.strings();
-        let expanded = if t.narrow {
-            0.
-        } else {
-            1. - self.collapse.value
-        };
+        let sidebar = self.sidebar_width(t);
+        let expanded = (sidebar - 64.) / 184.;
         let label_opacity = ((expanded - 0.35) / 0.65).max(0.);
         let entry = self.nav.page_entry.value;
         let nav = |page: Page, label: &'static str, glyph: &'static str, color: u32| {
@@ -387,16 +416,13 @@ impl Desktop {
                             .child(t.label(label)),
                     )
                 })
-                .on_click(cx.listener(move |a, _, _, cx| {
-                    a.desktop.navigate(page);
-                    cx.notify();
-                }))
+                .on_click(cx.listener(move |a, _, _, cx| a.show_page(page, cx)))
         };
         let side = div()
             .flex()
             .flex_col()
             .flex_shrink_0()
-            .w(px(64. + 184. * expanded))
+            .w(px(sidebar))
             .px(px(10.))
             .pt(px(8.))
             .pb(px(14.))
@@ -454,6 +480,12 @@ impl Desktop {
                 "\u{e8d6}",
                 if t.dark { 0x68ccff } else { 0x0078d4 },
             ))
+            .child(nav(
+                Page::ForYou,
+                s.for_you,
+                "\u{e734}",
+                if t.dark { 0xf2bd76 } else { 0xb06a12 },
+            ))
             .child(div().flex_1())
             .child(nav(
                 Page::Settings,
@@ -463,12 +495,13 @@ impl Desktop {
             ));
         let title = match self.nav.page {
             Page::Music => s.music,
+            Page::ForYou => s.for_you,
             Page::Queue => s.queue,
             Page::Profile => s.profile,
             Page::Settings => s.app,
         };
         let queue = self.nav.page == Page::Queue;
-        let music = self.nav.page == Page::Music || queue;
+        let music = matches!(self.nav.page, Page::Music | Page::ForYou | Page::Queue);
         let inset = px(if t.small { 12. } else { 32. });
         let header = div()
             .flex()
@@ -535,28 +568,32 @@ impl Desktop {
                         ),
                 )
             })
-            .when(!queue && music && lib.page_error.is_some(), |d| {
-                d.when(!t.narrow, |d| {
-                    let message = if lib.page_error.is_some_and(library::Error::rejects_session) {
-                        s.music_denied
-                    } else {
-                        s.page_error
-                    };
-                    d.child(div().text_color(t.muted).child(t.label(message)))
-                })
-                .child(
-                    t.button(s.retry)
-                        .id("retry-page")
-                        .on_click(cx.listener(|a, _, _, cx| {
+            .when(
+                self.nav.page == Page::Music
+                    && self.nav.tab == Tab::Tracks
+                    && lib.page_error.is_some(),
+                |d| {
+                    d.when(!t.narrow, |d| {
+                        let message = if lib.page_error.is_some_and(library::Error::rejects_session)
+                        {
+                            s.music_denied
+                        } else {
+                            s.page_error
+                        };
+                        d.child(div().text_color(t.muted).child(t.label(message)))
+                    })
+                    .child(t.button(s.retry).id("retry-page").on_click(cx.listener(
+                        |a, _, _, cx| {
                             if matches!(&a.state, crate::State::SignedIn(lib) if lib.next.is_some())
                             {
                                 a.load_pages(cx);
                             } else {
                                 a.prepare(crate::library::Refresh::Full, cx);
                             }
-                        })),
-                )
-            });
+                        },
+                    )))
+                },
+            );
         let content = div()
             .flex_1()
             .min_w_0()
@@ -598,7 +635,7 @@ impl Desktop {
                 d.child(div().text_color(t.accent).child(t.label(s.storage_error)))
             })
             .child(if music {
-                self.music(lib, t, s, message, detail, cx)
+                self.music(lib, t, lang, message, detail, cx)
                     .into_any_element()
             } else {
                 self.settings(lib, t, lang, cx).into_any_element()
@@ -690,7 +727,7 @@ impl Desktop {
         s: &Strings,
         cx: &mut Context<Login>,
     ) -> Option<gpui::AnyElement> {
-        if self.nav.page != Page::Music {
+        if !matches!(self.nav.page, Page::Music | Page::ForYou) {
             return None;
         }
         Some(self.search(t, s, cx).into_any_element())
@@ -996,7 +1033,7 @@ impl Desktop {
 
 fn group(track: &Track, tab: Tab) -> Option<(String, String)> {
     match tab {
-        Tab::Tracks => None,
+        Tab::Tracks | Tab::Playlists => None,
         Tab::Artists => Some((track.artist.to_lowercase(), track.artist.clone())),
         Tab::Albums => {
             let a = track.album.as_ref()?;
@@ -1023,6 +1060,8 @@ impl Desktop {
         let query = n.search.text.trim().to_lowercase();
         let mut rows = Vec::new();
         let mut groups = BTreeMap::new();
+        let local_group =
+            !self.remote_tracks() && n.tab != Tab::Tracks && (group_results || n.group.is_some());
         for (index, track) in tracks.iter().enumerate() {
             if !query.is_empty()
                 && ![
@@ -1036,7 +1075,7 @@ impl Desktop {
             {
                 continue;
             }
-            if n.tab != Tab::Tracks && (group_results || n.group.is_some()) {
+            if local_group {
                 let Some((id, _)) = group(track, n.tab) else {
                     continue;
                 };
@@ -1045,18 +1084,44 @@ impl Desktop {
                         continue;
                     }
                 } else {
-                    groups.entry(id).or_insert(Row { index, count: 0 }).count += 1;
+                    let row = groups.entry(id).or_insert(Row { index, count: 0 });
+                    if tracks[row.index].artwork().is_none() && track.artwork().is_some() {
+                        row.index = index;
+                    }
+                    row.count += 1;
                     continue;
                 }
             }
             rows.push(Row { index, count: 1 });
         }
         rows.extend(groups.into_values());
+        if local_group && n.tab == Tab::Albums && n.group.is_none() {
+            rows.sort_unstable_by_key(|r| r.index);
+        }
         rows
     }
 }
 
+fn scroll_row(i: usize, weak: &gpui::WeakEntity<Login>, smooth: bool) -> gpui::Stateful<Div> {
+    let scroll_view = weak.clone();
+    div().id(("row", i)).when(smooth, |d| {
+        d.on_scroll(move |event, _, cx| {
+            let _ = scroll_view.update(cx, |app, cx| {
+                if app.desktop.nav.scroll.wheel(event.delta) {
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            });
+        })
+    })
+}
+
 fn cover(name: &str, artist: bool) -> Div {
+    cover_at(name, artist, 38.)
+}
+
+fn cover_at(name: &str, artist: bool, side: f32) -> Div {
+    let scale = side / 38.;
     let colors = [
         (0xf5a44c, 0xc14e65),
         (0x46c0c5, 0x23529e),
@@ -1070,9 +1135,13 @@ fn cover(name: &str, artist: bool) -> Div {
         .fold(0usize, |n, b| n.wrapping_mul(31).wrapping_add(b as usize));
     let (a, b) = colors[hash % colors.len()];
     div()
-        .size(px(38.))
+        .size(px(side))
         .flex_shrink_0()
-        .rounded(px(if artist { 19. } else { 5. }))
+        .rounded(px(if artist {
+            side * 0.5
+        } else {
+            (5. * scale).min(8.)
+        }))
         .flex()
         .items_center()
         .justify_center()
@@ -1083,13 +1152,15 @@ fn cover(name: &str, artist: bool) -> Div {
         ))
         .text_color(rgb(0xffffff))
         .when(artist, |d| {
-            d.font_weight(FontWeight::SEMIBOLD)
+            d.text_size(px(side * 0.35))
+                .line_height(px(side * 0.45))
+                .font_weight(FontWeight::SEMIBOLD)
                 .child(name.chars().take(1).collect::<String>())
         })
         .when(!artist, |d| {
             d.child(
                 div()
-                    .size(px(26.))
+                    .size(px(26. * scale))
                     .rounded_full()
                     .bg(rgba(0x151523bc))
                     .flex()
@@ -1097,7 +1168,7 @@ fn cover(name: &str, artist: bool) -> Div {
                     .justify_center()
                     .child(
                         div()
-                            .size(px(18.))
+                            .size(px(18. * scale))
                             .rounded_full()
                             .border_1()
                             .border_color(rgba(0xffffff33))
@@ -1106,13 +1177,13 @@ fn cover(name: &str, artist: bool) -> Div {
                             .justify_center()
                             .child(
                                 div()
-                                    .size(px(9.))
+                                    .size(px(9. * scale))
                                     .rounded_full()
                                     .bg(rgb(a))
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .child(div().size(px(3.)).rounded_full().bg(rgb(b))),
+                                    .child(div().size(px(3. * scale)).rounded_full().bg(rgb(b))),
                             ),
                     ),
             )
@@ -1124,11 +1195,12 @@ impl Desktop {
         &self,
         lib: &Library,
         t: Theme,
-        s: &Strings,
+        lang: Language,
         message: &'static str,
         detail: Option<String>,
         cx: &mut Context<Login>,
     ) -> Div {
+        let s = lang.strings();
         let n = &self.nav;
         let tab = n.tab;
         let entry = n.tab_entry.value;
@@ -1140,8 +1212,9 @@ impl Desktop {
             .children(
                 [
                     (Tab::Tracks, s.all_tracks),
-                    (Tab::Artists, s.artists),
+                    (Tab::Playlists, s.playlists),
                     (Tab::Albums, s.albums),
+                    (Tab::Artists, s.artists),
                 ]
                 .map(|(kind, label)| {
                     div()
@@ -1169,6 +1242,9 @@ impl Desktop {
                         .child(t.label(label))
                         .on_click(cx.listener(move |a, _, _, cx| {
                             a.desktop.select_tab(kind);
+                            if kind == Tab::Playlists {
+                                a.fetch_playlists(cx);
+                            }
                             cx.notify();
                         }))
                 }),
@@ -1179,8 +1255,8 @@ impl Desktop {
             .min_h_0()
             .flex()
             .flex_col()
-            .when(!queue, |d| d.child(tabs));
-        let pane = div()
+            .when(n.page == Page::Music, |d| d.child(tabs));
+        let mut pane = div()
             .flex_1()
             .min_h_0()
             .flex()
@@ -1201,8 +1277,7 @@ impl Desktop {
                         .child(icon("\u{e72b}", 16.))
                         .child(div().truncate().child(title.clone()))
                         .on_click(cx.listener(|a, _, _, cx| {
-                            a.desktop.nav.scroll = Default::default();
-                            a.desktop.nav.group = None;
+                            a.desktop.close_group();
                             cx.notify();
                         })),
                 )
@@ -1220,11 +1295,102 @@ impl Desktop {
                 .child(icon("\u{e8d6}", 30.).text_color(t.accent))
                 .child(t.label(caption))
         };
-        let tracks = if queue {
-            &self.player.queue.tracks
-        } else if let Ok(tracks) = &lib.tracks {
-            tracks
-        } else {
+        let grid = tab != Tab::Tracks && n.group.is_none();
+        let playlists = tab == Tab::Playlists && grid;
+        if n.page == Page::ForYou {
+            if self.catalog.based_on.is_empty() {
+                return body.child(pane.child(center(s.select_track)));
+            }
+            pane = pane.child(
+                div()
+                    .flex()
+                    .gap(px(6.))
+                    .mb(px(18.))
+                    .pr(px(16.))
+                    .text_color(t.muted)
+                    .child(t.label(s.similar_to))
+                    .child(
+                        div()
+                            .truncate()
+                            .text_color(t.ink)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(self.catalog.based_on.clone()),
+                    ),
+            );
+        }
+        if playlists || !queue && self.catalog.source != TrackSource::Library {
+            let (empty, loading, error) = if playlists {
+                let list = &self.catalog.playlists;
+                (list.items.is_empty(), list.loading(), list.error)
+            } else {
+                let list = &self.catalog.selection;
+                (list.items.is_empty(), list.loading(), list.error)
+            };
+            if loading && empty {
+                return body.child(pane.child(center(s.loading_list)));
+            }
+            if empty && tab == Tab::Albums && error.is_none() {
+                pane = pane.child(
+                    div()
+                        .text_color(t.muted)
+                        .mb(px(12.))
+                        .child(t.label(s.album_fallback)),
+                );
+            }
+            if let Some(error) = error {
+                let info = if error.rejects_session() {
+                    s.music_denied
+                } else {
+                    s.list_error
+                };
+                let retry = t
+                    .button(s.retry)
+                    .id("retry-collection")
+                    .on_click(cx.listener(move |a, _, _, cx| {
+                        if playlists {
+                            a.fetch_playlists(cx)
+                        } else {
+                            a.fetch_selection(cx)
+                        }
+                    }));
+                if empty && tab != Tab::Albums {
+                    return body.child(pane.child(center(info).child(retry)));
+                }
+                pane = pane.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(10.))
+                        .mb(px(8.))
+                        .child(t.label(if empty { s.album_fallback } else { info }))
+                        .child(retry),
+                );
+            }
+        }
+        if playlists {
+            let query = n.search.text.trim().to_lowercase();
+            let rows: Vec<_> = self
+                .catalog
+                .playlists
+                .items
+                .iter()
+                .enumerate()
+                .filter(|(_, playlist)| {
+                    query.is_empty() || playlist.title.to_lowercase().contains(&query)
+                })
+                .map(|(index, _)| Row { index, count: 1 })
+                .collect();
+            return body.child(pane.child(if rows.is_empty() {
+                center(if query.is_empty() {
+                    s.no_playlists
+                } else {
+                    s.no_results
+                })
+            } else {
+                self.grid(lib, t, lang, rows, cx)
+            }));
+        }
+        let Some((tracks, source)) = self.current_list(lib) else {
             return body.child(
                 pane.child(
                     center(message)
@@ -1247,6 +1413,8 @@ impl Desktop {
         body.child(if rows.is_empty() {
             pane.child(center(if queue {
                 s.empty_queue
+            } else if tracks.is_empty() && source != TrackSource::Library {
+                s.no_tracks
             } else if tracks.is_empty() {
                 s.empty
             } else if !n.search.text.is_empty() {
@@ -1256,9 +1424,10 @@ impl Desktop {
             } else {
                 s.no_results
             }))
+        } else if grid {
+            pane.child(self.grid(lib, t, lang, rows, cx))
         } else {
             let tracks = tracks.clone();
-            let grouped = tab != Tab::Tracks && n.group.is_none();
             let compact = self.prefs.compact;
             let weak = cx.weak_entity();
             let smooth = self.animations();
@@ -1271,14 +1440,15 @@ impl Desktop {
                 .get(self.player.queue.cursor)
                 .copied();
             let current = self.player.queue.current().and_then(Track::key);
+            let same_list = self.player.queue.source == source;
             let playing = self.player.playing();
-            let list_id = (n.page as usize) * 10 + (tab as usize) * 2 + usize::from(grouped);
+            let list_id = (n.page as usize) * 10 + (tab as usize) * 2;
             let list = gpui::uniform_list(("tracks", list_id), count, move |range, _, cx| {
                 range
                     .map(|i| {
                         let row = &rows[i];
                         let track = &tracks[row.index];
-                        let active = !grouped
+                        let active = same_list
                             && selected == Some(row.index)
                             && (queue || current == track.key());
                         let album = track
@@ -1286,19 +1456,7 @@ impl Desktop {
                             .as_ref()
                             .and_then(|a| a.title.as_deref())
                             .unwrap_or_default();
-                        let scroll_view = weak.clone();
-                        let mut line = div()
-                            .id(("row", i))
-                            .when(smooth, |d| {
-                                d.on_scroll(move |event, _, cx| {
-                                    let _ = scroll_view.update(cx, |app, cx| {
-                                        if app.desktop.nav.scroll.wheel(event.delta) {
-                                            cx.stop_propagation();
-                                            cx.notify();
-                                        }
-                                    });
-                                })
-                            })
+                        let mut line = scroll_row(i, &weak, smooth)
                             .flex()
                             .items_center()
                             .w_full()
@@ -1319,36 +1477,26 @@ impl Desktop {
                                 )
                             })
                             .hover(move |d| d.bg(t.hover));
-                        let title = if grouped {
-                            group(track, tab).unwrap().1
+                        let art = track
+                            .artwork()
+                            .and_then(|url| covers.get(url, &client, &weak, cx));
+                        if let Some(image) = art {
+                            line = line.child(
+                                gpui::img(image)
+                                    .size(px(if compact { 30. } else { 38. }))
+                                    .flex_shrink_0()
+                                    .rounded(px(5.)),
+                            );
                         } else {
-                            track.title.clone()
-                        };
-                        let artist_group = grouped && tab == Tab::Artists;
-                        if !compact && artist_group {
-                            line = line.child(cover(&title, true));
-                        } else if !artist_group {
-                            let art = track
-                                .artwork()
-                                .and_then(|url| covers.get(url, &client, &weak, cx));
-                            if let Some(image) = art {
-                                line = line.child(
-                                    gpui::img(image)
-                                        .size(px(if compact { 30. } else { 38. }))
-                                        .flex_shrink_0()
-                                        .rounded(px(5.)),
-                                );
+                            let name = if album.is_empty() {
+                                &track.artist
                             } else {
-                                let name = if album.is_empty() {
-                                    &track.artist
-                                } else {
-                                    album
-                                };
-                                line = line
-                                    .child(cover(name, false).when(compact, |d| d.size(px(30.))));
-                            }
+                                album
+                            };
+                            line =
+                                line.child(cover(name, false).when(compact, |d| d.size(px(30.))));
                         }
-                        let artist = !grouped || tab == Tab::Albums;
+
                         line = line.child(
                             div()
                                 .flex_1()
@@ -1358,9 +1506,9 @@ impl Desktop {
                                         .truncate()
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .when(active, |d| d.text_color(t.accent))
-                                        .child(title),
+                                        .child(track.title.clone()),
                                 )
-                                .when(artist && (!compact || t.small), |d| {
+                                .when(!compact || t.small, |d| {
                                     d.child(
                                         div()
                                             .truncate()
@@ -1371,7 +1519,7 @@ impl Desktop {
                                     )
                                 }),
                         );
-                        if compact && artist && !t.small {
+                        if compact && !t.small {
                             line = line.child(
                                 div()
                                     .flex_1()
@@ -1381,72 +1529,65 @@ impl Desktop {
                             );
                         }
                         let view = weak.clone();
-                        if grouped {
-                            let target = group(track, tab);
-                            line.cursor_pointer()
-                                .child(div().text_color(t.muted).child(row.count.to_string()))
-                                .child(icon("\u{e76c}", 12.))
-                                .on_click(move |_, _, cx| {
-                                    let _ = view.update(cx, |a, cx| {
-                                        a.desktop.nav.group = target.clone();
-                                        a.desktop.nav.scroll = Default::default();
-                                        a.desktop.nav.search = Default::default();
-                                        cx.notify();
-                                    });
-                                })
-                        } else {
-                            let duration = track
-                                .duration
-                                .map(|d| format!("{}:{:02}", d / 60, d % 60))
-                                .unwrap_or_default();
-                            let index = row.index;
-                            line.cursor_pointer()
-                                .when(!t.small, |d| {
-                                    d.child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .truncate()
-                                            .text_color(t.muted)
-                                            .child(album.to_owned()),
-                                    )
-                                })
-                                .child(div().w(px(16.)).flex_shrink_0().when(active, |d| {
-                                    d.child(
-                                        icon(if playing { "\u{e995}" } else { "\u{e769}" }, 14.)
-                                            .text_color(t.accent),
-                                    )
-                                }))
-                                .child(
+                        let duration = track
+                            .duration
+                            .map(|d| format!("{}:{:02}", d / 60, d % 60))
+                            .unwrap_or_default();
+                        let index = row.index;
+                        line.cursor_pointer()
+                            .when(!t.small, |d| {
+                                d.child(
                                     div()
-                                        .w(px(42.))
-                                        .flex_shrink_0()
-                                        .text_right()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
                                         .text_color(t.muted)
-                                        .text_size(px(13.))
-                                        .child(duration),
+                                        .child(album.to_owned()),
                                 )
-                                .on_click(move |_, _, cx| {
-                                    let _ = view.update(cx, |app, cx| app.choose_track(index, cx));
-                                })
-                        }
+                            })
+                            .child(div().w(px(16.)).flex_shrink_0().when(active, |d| {
+                                d.child(
+                                    icon(if playing { "\u{e995}" } else { "\u{e769}" }, 14.)
+                                        .text_color(t.accent),
+                                )
+                            }))
+                            .child(
+                                div()
+                                    .w(px(42.))
+                                    .flex_shrink_0()
+                                    .text_right()
+                                    .text_color(t.muted)
+                                    .text_size(px(13.))
+                                    .child(duration),
+                            )
+                            .on_click(move |_, _, cx| {
+                                let _ = view.update(cx, |app, cx| app.choose_track(index, cx));
+                            })
                     })
                     .collect()
-            })
-            .track_scroll(&n.scroll.handle)
+            });
+            pane.child(self.scroll_list(list, t, cx))
+        })
+    }
+    fn scroll_list(&self, list: gpui::UniformList, t: Theme, cx: &mut Context<Login>) -> Div {
+        let scroll = &self.nav.scroll;
+        let list = list
+            .track_scroll(&scroll.handle)
             .flex_1()
             .min_w_0()
             .h_full();
-            pane.child(div().flex().flex_1().min_h_0().child(list).child(
-                n.scroll.bar(t.muted).on_mouse_down(
-                    gpui::MouseButton::Left,
-                    cx.listener(|a, event: &gpui::MouseDownEvent, _, cx| {
-                        a.desktop.nav.scroll.begin_drag(event.position.y);
-                        cx.notify();
-                    }),
-                ),
+        div()
+            .flex()
+            .flex_1()
+            .min_h_0()
+            .child(list)
+            .child(scroll.bar(t.muted).on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(|a, event: &gpui::MouseDownEvent, _, cx| {
+                    a.desktop.nav.scroll.begin_drag(event.position.y);
+                    cx.notify();
+                }),
             ))
-        })
     }
 }
 

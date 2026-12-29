@@ -61,6 +61,14 @@ pub struct Strings {
     pub profile: &'static str,
     pub settings: &'static str,
     pub all_tracks: &'static str,
+    pub playlists: &'static str,
+    pub for_you: &'static str,
+    pub similar_to: &'static str,
+    pub no_playlists: &'static str,
+    pub no_tracks: &'static str,
+    pub loading_list: &'static str,
+    pub list_error: &'static str,
+    pub album_fallback: &'static str,
     pub artists: &'static str,
     pub albums: &'static str,
     pub search: &'static str,
@@ -144,6 +152,14 @@ const RU: Strings = Strings {
     profile: "Профиль",
     settings: "Настройки",
     all_tracks: "Треки",
+    playlists: "Плейлисты",
+    for_you: "Для вас",
+    similar_to: "Похожие на",
+    no_playlists: "У вас пока нет плейлистов.",
+    no_tracks: "В этой подборке пока нет треков.",
+    loading_list: "Загружаем из VK…",
+    list_error: "Не удалось загрузить список из VK.",
+    album_fallback: "Показаны треки из вашей музыки.",
     artists: "Исполнители",
     albums: "Альбомы",
     search: "Поиск в музыке",
@@ -227,6 +243,14 @@ const EN: Strings = Strings {
     profile: "Profile",
     settings: "Settings",
     all_tracks: "Tracks",
+    playlists: "Playlists",
+    for_you: "For you",
+    similar_to: "Similar to",
+    no_playlists: "You have no playlists yet.",
+    no_tracks: "No tracks in this collection yet.",
+    loading_list: "Loading from VK…",
+    list_error: "Couldn’t load this list from VK.",
+    album_fallback: "Showing tracks from your library.",
     artists: "Artists",
     albums: "Albums",
     search: "Search music",
@@ -257,6 +281,20 @@ const EN: Strings = Strings {
 };
 
 impl Language {
+    pub fn track_count(self, count: usize) -> String {
+        let noun = match self {
+            Self::English if count == 1 => "track",
+            Self::English => "tracks",
+            Self::Russian if (11..=14).contains(&(count % 100)) => "треков",
+            Self::Russian => match count % 10 {
+                1 => "трек",
+                2..=4 => "трека",
+                _ => "треков",
+            },
+        };
+        format!("{count} {noun}")
+    }
+
     pub fn strings(self) -> &'static Strings {
         match self {
             Self::Russian => &RU,
@@ -312,6 +350,15 @@ mod tests {
         for code in ["", "ru", "unknown"] {
             assert_eq!(Language::from_code(code), Language::Russian);
         }
+    }
+
+    #[test]
+    fn track_counts_follow_the_selected_language() {
+        assert_eq!(Language::Russian.track_count(21), "21 трек");
+        assert_eq!(Language::Russian.track_count(103), "103 трека");
+        assert_eq!(Language::Russian.track_count(111), "111 треков");
+        assert_eq!(Language::English.track_count(1), "1 track");
+        assert_eq!(Language::English.track_count(2), "2 tracks");
     }
 
     #[test]

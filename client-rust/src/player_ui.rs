@@ -144,15 +144,21 @@ impl Login {
             return;
         };
         let queue_page = self.desktop.nav.page == Page::Queue;
-        let q = &mut self.desktop.player.queue;
+        let q = &self.desktop.player.queue;
         let selected = q.order.get(q.cursor) == Some(&index)
             && (queue_page
-                || lib.tracks.as_ref().is_ok_and(|tracks| {
-                    tracks.get(index).and_then(Track::key) == q.current().and_then(Track::key)
-                }));
+                || self
+                    .desktop
+                    .current_list(lib)
+                    .is_some_and(|(tracks, source)| {
+                        q.source == source
+                            && tracks.get(index).and_then(Track::key)
+                                == q.current().and_then(Track::key)
+                    }));
         if selected {
             self.control(Action::Toggle, cx);
         } else if queue_page {
+            let q = &mut self.desktop.player.queue;
             if let Some(pos) = q.order.iter().position(|&item| item == index)
                 && q.select(pos)
             {
@@ -167,9 +173,12 @@ impl Login {
         let State::SignedIn(lib) = &self.state else {
             return;
         };
-        let Ok(tracks) = &lib.tracks else { return };
+        let Some((tracks, source)) = self.desktop.current_list(lib) else {
+            return;
+        };
         let n = &self.desktop.nav;
-        let all = n.group.is_none() && n.search.text.trim().is_empty();
+        let all = (n.group.is_none() || source != TrackSource::Library)
+            && n.search.text.trim().is_empty();
         let indices: Vec<_> = if all {
             (0..tracks.len()).collect()
         } else {
@@ -195,7 +204,7 @@ impl Login {
         self.desktop
             .player
             .queue
-            .start(tracks.clone(), indices, cursor, all);
+            .start(tracks.clone(), source, indices, cursor, all);
         self.play_current(cx);
     }
 }

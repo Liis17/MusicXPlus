@@ -131,9 +131,9 @@ impl Player {
         let _ = engine.timeline(self.position, self.duration);
     }
 
-    pub fn extend_queue(&mut self, tracks: &Arc<Vec<Track>>) {
+    pub fn extend_queue(&mut self, source: &library::TrackSource, tracks: &Arc<Vec<Track>>) {
         let next = self.queue.has_next();
-        self.queue.extend(tracks);
+        self.queue.extend(source, tracks);
         if !next && self.queue.has_next() {
             self.sync();
         }
@@ -309,10 +309,12 @@ impl Login {
         let client = lib.client.clone();
         let refresh = if matches!(attempt, Attempt::Refresh) {
             let offset = index.saturating_sub(library::PAGE_SIZE / 2);
-            self.session
-                .current()
-                .cloned()
-                .map(|session| (session, lib.page_request(self.language.code(), offset)))
+            self.session.current().cloned().map(|session| {
+                (
+                    session,
+                    lib.page_request(self.language.code(), p.queue.source.clone(), offset),
+                )
+            })
         } else {
             None
         };
@@ -522,7 +524,13 @@ mod tests {
         let mut other = track.clone();
         other.sources.truncate(1);
         let mut p = Player::default();
-        p.queue.start(Arc::new(vec![track]), vec![0], 0, true);
+        p.queue.start(
+            Arc::new(vec![track]),
+            library::TrackSource::Library,
+            vec![0],
+            0,
+            true,
+        );
         p.page = Arc::new(vec![other]);
         p.begin();
         assert!(matches!(
@@ -541,8 +549,13 @@ mod tests {
         let track: Track =
             serde_json::from_str(r#"{"owner_id":4,"id":7,"artist":"A","title":"B"}"#).unwrap();
         let mut p = Player::default();
-        p.queue
-            .start(Arc::new(vec![track.clone()]), vec![0], 0, true);
+        p.queue.start(
+            Arc::new(vec![track.clone()]),
+            library::TrackSource::Library,
+            vec![0],
+            0,
+            true,
+        );
         p.begin();
         assert!(matches!(
             p.attempts.make_contiguous(),
