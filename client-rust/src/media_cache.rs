@@ -1,4 +1,4 @@
-use crate::library::{self, Track};
+use crate::library::{self, Error, Track};
 use gpui::RenderImage;
 use reqwest::{Url, blocking::Client};
 use serde_json::Value;
@@ -17,6 +17,7 @@ use std::{
 const AUDIO_TYPES: &[&str] = &["mp3", "m4a", "aac", "flac", "wav", "ogg"];
 const COVER_TYPES: &[&str] = &["jpg", "png", "webp", "bmp"];
 const MAX_FILE: u64 = 128 * 1024 * 1024;
+const MAX_MANIFEST: u64 = 1024 * 1024;
 const MAX_AUDIO_CACHE: u64 = 2 * 1024 * 1024 * 1024;
 
 #[derive(Clone, PartialEq)]
@@ -28,13 +29,18 @@ pub struct Source {
 pub enum Location {
     File(PathBuf),
     Stream(Url),
+    Manifest {
+        url: Url,
+        mime: &'static str,
+        bytes: Vec<u8>,
+    },
 }
 
 // A URL can be signed. Pass it on unchanged and keep it out of filenames and logs.
 pub fn sources(item: &Value) -> Vec<Source> {
     let mut result = Vec::new();
     let mut add = |value: &Value, kind: &str| {
-        let Some(url) = value.as_str().and_then(library::cdn_url) else {
+        let Some(url) = value.as_str().and_then(library::audio_url) else {
             return;
         };
         if result.iter().any(|(_, s): &(u8, Source)| s.url == url) {
@@ -229,59 +235,100 @@ pub fn cacheable(response: &reqwest::blocking::Response) -> bool {
         .any(|directive| directive.trim().eq_ignore_ascii_case("no-store"))
 }
 
+fn manifest_type(prefix: &[u8]) -> Option<&'static str> {
+    let text = prefix
+        .strip_prefix(b"\xef\xbb\xbf")
+        .unwrap_or(prefix)
+        .trim_ascii_start();
+    if text.starts_with(b"#EXTM3U") {
+        Some("application/vnd.apple.mpegurl")
+    } else if text.starts_with(b"<MPD")
+        || (text.starts_with(b"<?xml") && text.windows(4).any(|w| w == b"<MPD"))
+    {
+        Some("application/dash+xml")
+    } else {
+        None
+    }
+}
+
 pub fn open(
     client: &Client,
     account: u64,
     track: &Track,
     source: &Source,
     cancelled: &AtomicBool,
-) -> Option<Location> {
+) -> Result<Location, Error> {
     let mut url = source.url.clone();
-    let base = track.key().and_then(|id| base(".track", (account, id)));
-    let Some(base) = base.filter(|_| !source.adaptive) else {
-        return Some(Location::Stream(url));
-    };
     // This client has automatic redirects disabled. Recheck every media host
     // and never send API credentials to the file server.
     for _ in 0..4 {
         if cancelled.load(Ordering::Relaxed) {
-            return None;
+            return Err(Error::Unavailable);
         }
-        let response = client
+        let mut response = client
             .get(url.clone())
-            .timeout(Duration::from_secs(90))
+            .timeout(Duration::from_secs(if source.adaptive { 12 } else { 90 }))
             .send()
-            .ok()?;
+            .map_err(|e| {
+                if e.is_timeout() {
+                    Error::Timeout
+                } else {
+                    Error::Unavailable
+                }
+            })?;
         if response.status().is_redirection() {
-            let link = response
+            url = response
                 .headers()
-                .get(reqwest::header::LOCATION)?
-                .to_str()
-                .ok()?;
-            url = library::cdn_url(url.join(link).ok()?.as_str())?;
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|link| url.join(link).ok())
+                .and_then(|next| library::audio_url(next.as_str()))
+                .ok_or(Error::InvalidResponse)?;
             continue;
         }
+        if response.status() == reqwest::StatusCode::PARTIAL_CONTENT {
+            // Never publish a single byte range as a complete track.
+            return Ok(Location::Stream(url));
+        }
         if response.status() != reqwest::StatusCode::OK {
-            return None;
+            return Err(Error::Http(response.status().as_u16()));
         }
         let length = response.content_length();
-        let mime = response
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|s| s.to_str().ok())
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        if mime.contains("mpegurl")
-            || mime.contains("dash+xml")
-            || length.is_some_and(|len| len > MAX_FILE)
-            || !cacheable(&response)
-        {
-            return Some(Location::Stream(url));
+        // Some CDN links have neither a manifest suffix nor the correct MIME.
+        // Keep the exact bytes and the final URI for relative segment addresses.
+        let mut prefix = Vec::new();
+        response
+            .by_ref()
+            .take(1024)
+            .read_to_end(&mut prefix)
+            .map_err(|_| Error::Unavailable)?;
+        if let Some(mime) = manifest_type(&prefix) {
+            response
+                .take(MAX_MANIFEST + 1 - prefix.len() as u64)
+                .read_to_end(&mut prefix)
+                .map_err(|_| Error::Unavailable)?;
+            if prefix.len() as u64 > MAX_MANIFEST {
+                return Ok(Location::Stream(url));
+            }
+            return Ok(Location::Manifest {
+                url,
+                mime,
+                bytes: prefix,
+            });
         }
-        return match save_audio(&base, response, length, cancelled) {
+        let Some(base) = track.key().and_then(|id| base(".track", (account, id))) else {
+            return Ok(Location::Stream(url));
+        };
+        if length.is_some_and(|len| len > MAX_FILE)
+            || !cacheable(&response)
+            || audio_type(&prefix).is_none()
+        {
+            return Ok(Location::Stream(url));
+        }
+        return match save_audio(&base, prefix.as_slice().chain(response), length, cancelled) {
             Ok(path) => {
-                trim(base.parent()?, &path, MAX_AUDIO_CACHE);
-                Some(Location::File(path))
+                trim(base.parent().unwrap(), &path, MAX_AUDIO_CACHE);
+                Ok(Location::File(path))
             }
             Err(e)
                 if matches!(
@@ -292,12 +339,12 @@ pub fn open(
                         | io::ErrorKind::ReadOnlyFilesystem
                 ) =>
             {
-                Some(Location::Stream(url))
+                Ok(Location::Stream(url))
             }
-            Err(_) => None,
+            Err(_) => Err(Error::Unavailable),
         };
     }
-    None
+    Err(Error::InvalidResponse)
 }
 
 // Only evict cache files created by this app. Never touch other files in .temp.
@@ -353,6 +400,73 @@ fn trim(dir: &Path, keep: &Path, limit: u64) {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_playlist_with_a_file_url_is_not_rejected_as_corrupt_audio() {
+        use std::{
+            io::{BufRead, BufReader},
+            net::TcpListener,
+        };
+        const BODY: &str =
+            "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:4,\npart.ts\n#EXT-X-ENDLIST\n";
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = Url::parse(&format!(
+            "http://{}/song.mp3?test=1",
+            server.local_addr().unwrap()
+        ))
+        .unwrap();
+        let reply = std::thread::spawn(move || {
+            let (mut socket, _) = server.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            for line in BufReader::new(&socket).lines() {
+                if line.unwrap().is_empty() {
+                    break;
+                }
+            }
+            write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{BODY}", BODY.len()).unwrap();
+        });
+        let track =
+            serde_json::from_value(json!({"owner_id":5,"id":7,"artist":"A","title":"B"})).unwrap();
+        let client = Client::builder().no_proxy().build().unwrap();
+        let source = Source {
+            url,
+            adaptive: false,
+        };
+        let location = open(&client, 42, &track, &source, &AtomicBool::new(false));
+        reply.join().unwrap();
+        let Location::Manifest { url, bytes, mime } = location.unwrap() else {
+            panic!("playlist was not recognized before reaching Windows");
+        };
+        assert_eq!(url, source.url);
+        assert_eq!(bytes, BODY.as_bytes());
+        assert_eq!(mime, "application/vnd.apple.mpegurl");
+    }
+
+    #[test]
+    fn okcdn_audio_includes_direct_and_fallback_links_but_rejects_lookalikes() {
+        let links = sources(&json!({
+            "url":"https://a.okcdn.ru/music/index.m3u8?sample=test",
+            "audio_streams":[
+                {"type":"mp3","url":"https://m1.audio.okcdn.ru/file?x=example%2Fvalue",
+                 "fallback_url":"https://m2.audio.okcdn.ru/other"},
+                {"url":"https://okcdn.ru.example.org/bad"},
+                {"url":"https://notokcdn.ru/bad"},
+                {"url":"https://user@audio.okcdn.ru/bad"},
+                {"url":"https://audio.okcdn.ru:8080/bad"},
+                {"url":"http://audio.okcdn.ru/bad"}
+            ]
+        }));
+        assert_eq!(links.len(), 3);
+        assert_eq!(
+            links[0].url.as_str(),
+            "https://m1.audio.okcdn.ru/file?x=example%2Fvalue"
+        );
+        assert_eq!(links[1].url.host_str(), Some("m2.audio.okcdn.ru"));
+        assert!(links[2].adaptive);
+        assert!(library::cdn_url("https://a.okcdn.ru/photo").is_none());
+    }
 
     #[test]
     fn streams_follow_format_priority_regardless_of_response_order() {

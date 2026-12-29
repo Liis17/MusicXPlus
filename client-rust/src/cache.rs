@@ -116,6 +116,7 @@ mod tests {
         range
             .map(|id| Track {
                 sources: Vec::new(),
+                restricted: false,
                 owner_id: Some(-22),
                 id: Some(id),
                 duration: None,

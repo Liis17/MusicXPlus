@@ -25,8 +25,16 @@ pub enum Phase {
     Playing,
     Paused,
     Finished,
-    Unavailable,
+    Unavailable(Failure),
     DeviceError,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Failure {
+    NoSource,
+    Restricted,
+    Request(library::Error),
+    Windows(i32),
 }
 
 enum Attempt {
@@ -139,12 +147,15 @@ impl Player {
         self.want_play = true;
         self.attempts.clear();
         self.attempts.push_back(Attempt::Disk);
-        let sources = matching_track(&self.page, track)
-            .filter(|fresh| !fresh.sources.is_empty())
-            .unwrap_or(track)
-            .sources
-            .clone();
-        self.attempts.extend(sources.into_iter().map(Attempt::Link));
+        // A refreshed page can offer fewer formats than the original list.
+        let fresh = matching_track(&self.page, track).map_or(&[][..], |t| t.sources.as_slice());
+        self.attempts.extend(
+            fresh
+                .iter()
+                .chain(track.sources.iter().filter(|s| !fresh.contains(s)))
+                .cloned()
+                .map(Attempt::Link),
+        );
         if track.key().is_some() {
             self.attempts.push_back(Attempt::Refresh);
         }
@@ -226,7 +237,9 @@ impl Player {
 
 fn matching_track<'a>(page: &'a [Track], track: &Track) -> Option<&'a Track> {
     let key = track.key()?;
-    page.iter().find(|t| t.key() == Some(key))
+    page.iter()
+        .filter(|t| t.key() == Some(key))
+        .max_by_key(|t| !t.sources.is_empty())
 }
 
 impl Login {
@@ -244,7 +257,7 @@ impl Login {
         self.desktop.cancel_seek();
         self.desktop.reveal_queue_track();
         self.sync_player_cover(cx);
-        self.attempt_source(cx);
+        self.attempt_source(Failure::NoSource, cx);
     }
 
     pub fn sync_player_cover(&mut self, cx: &mut Context<Self>) {
@@ -278,11 +291,11 @@ impl Login {
         .detach();
     }
 
-    fn attempt_source(&mut self, cx: &mut Context<Self>) {
+    fn attempt_source(&mut self, previous: Failure, cx: &mut Context<Self>) {
         let p = &mut self.desktop.player;
         p.cancel_attempt();
         let (Some(attempt), State::SignedIn(lib)) = (p.attempts.pop_front(), &self.state) else {
-            p.stop(Phase::Unavailable);
+            p.stop(Phase::Unavailable(previous));
             cx.notify();
             return;
         };
@@ -315,41 +328,71 @@ impl Login {
                     if p.generation != generation {
                         return;
                     }
-                    if let Ok(page) = page
-                        && let Some(fresh) = matching_track(&page, &track)
-                    {
-                        p.attempts
-                            .extend(fresh.sources.iter().cloned().map(Attempt::Link));
-                        p.page = page;
+                    match page {
+                        Ok(page) => {
+                            let mut reason = previous;
+                            if let Some(fresh) = matching_track(&page, &track) {
+                                if fresh.restricted {
+                                    reason = Failure::Restricted;
+                                }
+                                p.attempts
+                                    .extend(fresh.sources.iter().cloned().map(Attempt::Link));
+                                p.page = page;
+                            }
+                            this.attempt_source(reason, cx);
+                        }
+                        Err(error) => this.attempt_source(Failure::Request(error), cx),
                     }
-                    this.attempt_source(cx);
                 });
                 return;
             }
             let location = smol::unblock(move || match attempt {
-                Attempt::Disk => media_cache::track_file(account, &track).map(Location::File),
+                Attempt::Disk => media_cache::track_file(account, &track)
+                    .map(Location::File)
+                    .ok_or(previous),
                 Attempt::Link(source) => {
                     media_cache::open(&client, account, &track, &source, &cancel)
+                        .map_err(Failure::Request)
                 }
-                Attempt::Refresh => None,
+                Attempt::Refresh => Err(previous),
             })
             .await;
             let source = match location {
-                Some(loc) => audio::source(&loc).await.ok(),
-                None => None,
+                Ok(loc) => {
+                    smol::future::or(
+                        async {
+                            audio::source(&loc)
+                                .await
+                                .map_err(|e| Failure::Windows(e.code().0))
+                        },
+                        async {
+                            smol::Timer::after(Duration::from_secs(30)).await;
+                            Err(Failure::Request(library::Error::Timeout))
+                        },
+                    )
+                    .await
+                }
+                Err(reason) => Err(reason),
             };
             let Ok(true) = view.update(cx, |this, cx| {
                 let p = &mut this.desktop.player;
                 if p.generation != generation {
                     return false;
                 }
-                if let (Some(engine), Some(source)) = (&mut p.engine, source)
-                    && engine.open(&source, generation).is_ok()
-                {
-                    return true;
+                let Some(engine) = &mut p.engine else {
+                    return false;
+                };
+                match source.and_then(|source| {
+                    engine
+                        .open(&source, generation)
+                        .map_err(|e| Failure::Windows(e.code().0))
+                }) {
+                    Ok(()) => true,
+                    Err(reason) => {
+                        this.attempt_source(reason, cx);
+                        false
+                    }
                 }
-                this.attempt_source(cx);
-                false
             }) else {
                 return;
             };
@@ -359,7 +402,7 @@ impl Login {
                 if this.desktop.player.generation == generation
                     && this.desktop.player.phase == Phase::Loading
                 {
-                    this.attempt_source(cx);
+                    this.attempt_source(Failure::Request(library::Error::Timeout), cx);
                 }
             });
         }));
@@ -388,7 +431,9 @@ impl Login {
                     p.stop(Phase::Finished);
                 }
             }
-            Event::Failed(g) if g == p.generation => self.attempt_source(cx),
+            Event::Failed(g, code) if g == p.generation => {
+                self.attempt_source(Failure::Windows(code), cx)
+            }
             _ => return,
         }
         cx.notify();
@@ -464,6 +509,31 @@ mod tests {
         assert!(matching_track(&page[..2], &track).is_none());
         track.owner_id = None;
         assert!(matching_track(&page, &track).is_none());
+    }
+
+    #[test]
+    fn a_refreshed_page_does_not_hide_the_tracks_other_sources() {
+        let mut track: Track =
+            serde_json::from_str(r#"{"owner_id":4,"id":7,"artist":"A","title":"B"}"#).unwrap();
+        track.sources = media_cache::sources(&serde_json::json!({
+            "url":"https://cdn.vk.com/a.mp3",
+            "audio_streams":[{"type":"hls_ts","url":"https://cdn.vk.com/a.m3u8"}]
+        }));
+        let mut other = track.clone();
+        other.sources.truncate(1);
+        let mut p = Player::default();
+        p.queue.start(Arc::new(vec![track]), vec![0], 0, true);
+        p.page = Arc::new(vec![other]);
+        p.begin();
+        assert!(matches!(
+            p.attempts.make_contiguous(),
+            [
+                Attempt::Disk,
+                Attempt::Link(_),
+                Attempt::Link(_),
+                Attempt::Refresh
+            ]
+        ));
     }
 
     #[test]

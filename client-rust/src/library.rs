@@ -47,6 +47,8 @@ pub struct Track {
     // Temporary URLs are only valid in the current session. Never persist them in SQLite.
     #[serde(skip)]
     pub sources: Vec<crate::media_cache::Source>,
+    #[serde(skip)]
+    pub restricted: bool,
     #[serde(default, deserialize_with = "thumbnail")]
     pub thumb: Option<String>,
     pub id: Option<i64>,
@@ -442,6 +444,14 @@ fn response(mut body: serde_json::Value) -> Result<serde_json::Value, Error> {
 }
 
 pub(crate) fn cdn_url(address: &str) -> Option<Url> {
+    checked_cdn_url(address, &[])
+}
+
+pub(crate) fn audio_url(address: &str) -> Option<Url> {
+    checked_cdn_url(address, &["okcdn.ru"])
+}
+
+fn checked_cdn_url(address: &str, extra: &[&str]) -> Option<Url> {
     let url = Url::parse(address).ok()?;
     let host = url.host_str()?;
     if url.scheme() != "https"
@@ -461,6 +471,7 @@ pub(crate) fn cdn_url(address: &str) -> Option<Url> {
             "vkusercdn.net",
         ]
         .iter()
+        .chain(extra)
         .any(|domain| host == *domain || host.ends_with(&format!(".{domain}")))
     {
         return None;
@@ -526,8 +537,15 @@ fn parse_tracks(body: serde_json::Value) -> Result<Arc<Vec<Track>>, Error> {
     let mut tracks = Vec::with_capacity(items.len());
     for item in items {
         let sources = crate::media_cache::sources(&item);
+        let restriction = &item["content_restricted"];
+        let restricted = sources.is_empty()
+            && (restriction.is_object()
+                || restriction == true
+                || restriction == 1
+                || restriction.as_str().is_some_and(|s| !s.is_empty()));
         let mut track: Track = serde_json::from_value(item).map_err(|_| Error::InvalidResponse)?;
         track.sources = sources;
+        track.restricted = restricted;
         tracks.push(track);
     }
     Ok(Arc::new(tracks))
@@ -762,6 +780,25 @@ mod tests {
         assert_eq!(
             parse_tracks(json!({"response":{}})).err(),
             Some(Error::InvalidResponse)
+        );
+    }
+
+    #[test]
+    fn missing_address_is_distinct_from_an_explicit_vk_restriction() {
+        let tracks = parse_tracks(json!({"response":{"items":[
+            {"artist":"A","title":"B","url":"","content_restricted":{"reason":"test"}},
+            {"artist":"A","title":"C","url":""},
+            {"artist":"A","title":"D","url":"","content_restricted":false},
+            {"artist":"A","title":"E","url":"https://audio.okcdn.ru/track.mp3"}
+        ]}}))
+        .unwrap();
+        assert!(tracks[0].restricted);
+        assert!(tracks[1..].iter().all(|track| !track.restricted));
+        assert_eq!(tracks[3].sources.len(), 1);
+        assert!(
+            !serde_json::to_string(&tracks[..])
+                .unwrap()
+                .contains("restricted")
         );
     }
 

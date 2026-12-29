@@ -6,13 +6,17 @@ use windows::{
     Media::{
         Core::MediaSource,
         MediaPlaybackStatus, MediaPlaybackType,
-        Playback::{MediaPlaybackSession, MediaPlayer},
+        Playback::{MediaPlaybackSession, MediaPlayer, MediaPlayerFailedEventArgs},
         PlaybackPositionChangeRequestedEventArgs, ShuffleEnabledChangeRequestedEventArgs,
+        Streaming::Adaptive::AdaptiveMediaSource,
         SystemMediaTransportControls as Controls, SystemMediaTransportControlsButton as Button,
         SystemMediaTransportControlsButtonPressedEventArgs,
         SystemMediaTransportControlsTimelineProperties as Timeline,
     },
-    Storage::{StorageFile, Streams::RandomAccessStreamReference},
+    Storage::{
+        StorageFile,
+        Streams::{DataWriter, InMemoryRandomAccessStream, RandomAccessStreamReference},
+    },
     core::{HSTRING, Result},
 };
 
@@ -34,7 +38,7 @@ pub enum Event {
     Command(Action),
     Opened(u64),
     Ended(u64),
-    Failed(u64),
+    Failed(u64, i32),
 }
 
 pub struct Engine {
@@ -65,7 +69,30 @@ pub async fn source(location: &Location) -> Result<MediaSource> {
     match location {
         Location::File(path) => MediaSource::CreateFromStorageFile(&local_file(path).await?),
         Location::Stream(url) => MediaSource::CreateFromUri(&Uri::CreateUri(&url.as_str().into())?),
+        Location::Manifest { url, mime, bytes } => {
+            let uri = Uri::CreateUri(&url.as_str().into())?;
+            manifest(&uri, mime, bytes)
+                .await
+                .or_else(|_| MediaSource::CreateFromUri(&uri))
+        }
     }
+}
+
+// Let Windows resolve the segments against the original URI, including when
+// the server advertised the playlist itself as an MP3 or a generic binary file.
+async fn manifest(uri: &Uri, mime: &str, bytes: &[u8]) -> Result<MediaSource> {
+    let stream = InMemoryRandomAccessStream::new()?;
+    let writer = DataWriter::CreateDataWriter(&stream.GetOutputStreamAt(0)?)?;
+    writer.WriteBytes(bytes)?;
+    writer.StoreAsync()?.await?;
+    writer.DetachStream()?;
+    let result = AdaptiveMediaSource::CreateFromStreamAsync(
+        &stream.GetInputStreamAt(0)?,
+        uri,
+        &mime.into(),
+    )?
+    .await?;
+    MediaSource::CreateFromAdaptiveMediaSource(&result.MediaSource()?)
 }
 
 pub async fn thumbnail(path: &Path) -> Result<RandomAccessStreamReference> {
@@ -169,13 +196,18 @@ impl Engine {
                 }))?,
         );
         let tx = self.output.clone();
-        self.failed = Some(
-            self.player
-                .MediaFailed(&TypedEventHandler::new(move |_, _| {
-                    let _ = tx.try_send(Event::Failed(generation));
-                    Ok(())
-                }))?,
-        );
+        self.failed = Some(self.player.MediaFailed(&TypedEventHandler::<
+            MediaPlayer,
+            MediaPlayerFailedEventArgs,
+        >::new(move |_, args| {
+            // ErrorMessage can contain the signed media URL. Keep only the HRESULT.
+            let code = args
+                .ok()
+                .and_then(|a| a.ExtendedErrorCode())
+                .map_or(0, |e| e.0);
+            let _ = tx.try_send(Event::Failed(generation, code));
+            Ok(())
+        }))?);
         self.player.SetSource(source)
     }
 

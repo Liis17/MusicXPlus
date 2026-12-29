@@ -1,7 +1,40 @@
 use super::*;
-use crate::{State, player::Phase};
+use crate::{
+    State,
+    player::{Failure, Phase},
+};
 use gpui::{Bounds, MouseButton, MouseDownEvent, canvas, fill, point, size};
 use std::{cell::Cell, rc::Rc};
+
+fn playback_error(t: Theme, s: &Strings, failure: Failure) -> gpui::AnyElement {
+    use library::Error;
+    let (label, code) = match failure {
+        Failure::NoSource => return t.label(s.no_source),
+        Failure::Restricted => return t.label(s.track_restricted),
+        Failure::Request(Error::Timeout) => return t.label(s.track_timeout),
+        Failure::Request(Error::Http(n)) => (s.track_load_error, format!("HTTP {n}")),
+        Failure::Request(Error::Vk(n)) => (s.track_load_error, format!("VK {n}")),
+        Failure::Request(Error::InvalidToken | Error::ExpiredToken) => {
+            return t.label(s.music_denied);
+        }
+        Failure::Request(_) => return t.label(s.track_load_error),
+        Failure::Windows(0) => return t.label(s.device_error),
+        Failure::Windows(hr) => {
+            let label = if hr as u32 == 0xc00d36c4 {
+                s.track_format_error
+            } else {
+                s.device_error
+            };
+            (label, format!("0x{hr:08X}"))
+        }
+    };
+    div()
+        .flex()
+        .gap(px(6.))
+        .child(code)
+        .child(t.label(label))
+        .into_any_element()
+}
 
 #[derive(Clone, Copy, PartialEq)]
 enum Slider {
@@ -311,7 +344,7 @@ impl Desktop {
             .child(if let Some(track) = current {
                 let detail = match p.phase {
                     Phase::Loading => t.label(s.loading_track),
-                    Phase::Unavailable => t.label(s.playback_error),
+                    Phase::Unavailable(failure) => playback_error(t, s, failure),
                     Phase::DeviceError => t.label(s.device_error),
                     _ => div()
                         .truncate()
