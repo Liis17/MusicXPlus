@@ -6,6 +6,7 @@ mod credentials;
 mod desktop;
 mod i18n;
 mod library;
+mod otp;
 mod qr;
 mod scramble;
 mod tray;
@@ -53,7 +54,7 @@ enum State {
         qr: auth::Qr,
         image: Arc<gpui::RenderImage>,
         expires: Instant,
-        code: String,
+        code: otp::Code,
         error: bool,
         submitting: bool,
     },
@@ -322,7 +323,7 @@ impl Login {
                                 qr: state_qr,
                                 image: state_image,
                                 expires,
-                                code: String::new(),
+                                code: otp::Code::default(),
                                 error: false,
                                 submitting: false,
                             };
@@ -403,18 +404,13 @@ impl Login {
                 error,
                 submitting,
             } => {
-                if *submitting || code.len() != 6 {
+                if *submitting {
                     return;
                 }
+                let Some(value) = code.value() else { return };
                 *submitting = true;
                 *error = false;
-                (
-                    auth.clone(),
-                    qr.clone(),
-                    image.clone(),
-                    *expires,
-                    code.clone(),
-                )
+                (auth.clone(), qr.clone(), image.clone(), *expires, value)
             }
             _ => return,
         };
@@ -437,7 +433,7 @@ impl Login {
                             ..
                         } = &mut this.state
                         {
-                            code.clear();
+                            *code = otp::Code::default();
                             *error = true;
                             *submitting = false;
                         }
@@ -478,39 +474,26 @@ impl Login {
         else {
             return;
         };
-        if *submitting {
+        let key = &event.keystroke;
+        if *submitting || key.modifiers.control || key.modifiers.alt {
             return;
         }
-        if event.keystroke.key == "backspace" {
-            if code.pop().is_some() {
+        if code.edit(&key.key, key.key_char.as_deref()) {
+            if key.key_char.is_some() {
                 *error = false;
-                cx.notify();
             }
-            return;
-        }
-        if let Some(digit) = event
-            .keystroke
-            .key_char
-            .as_deref()
-            .and_then(|value| value.chars().next())
-            .filter(|c| c.is_ascii_digit())
-        {
-            if code.len() < 6 {
-                code.push(digit);
-                *error = false;
-                cx.notify();
-            }
+            cx.notify();
         }
     }
 
     fn content(
         &self,
         dark: bool,
-        maximized: bool,
-        width: gpui::Pixels,
+        window: &Window,
         frame: Option<scramble::Frame>,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
+        let maximized = window.is_maximized();
         let text = self.language.strings();
         let animated = |label| scramble::label(label, frame);
         let shade = if dark {
@@ -599,7 +582,7 @@ impl Login {
             _ => None,
         };
         if let State::SignedIn(library) = &self.state {
-            let theme = desktop::Theme::new(dark, accent, frame, width);
+            let theme = desktop::Theme::new(dark, accent, frame, window.viewport_size().width);
             return self
                 .desktop
                 .render(library, theme, self.language, message, detail, cx)
@@ -708,38 +691,21 @@ impl Login {
                 submitting,
                 ..
             } => {
-                let display = (0..6)
-                    .map(|i| {
-                        code.chars()
-                            .nth(i)
-                            .map(|c| c.to_string())
-                            .unwrap_or_else(|| "·".to_owned())
-                    })
-                    .collect::<Vec<_>>()
-                    .join("  ");
-                card.child(
-                    div()
-                        .mt(px(20.))
-                        .w_full()
-                        .h(px(56.))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(6.))
-                        .bg(surface)
-                        .border_b_2()
-                        .border_color(if *error { rgb(0xd13438) } else { accent })
-                        .text_size(px(24.))
-                        .child(display),
-                )
+                let ready = code.complete() && !*submitting;
+                card.child(code.fields(
+                    self.focus.is_focused(window) && window.is_window_active(),
+                    *submitting,
+                    *error,
+                    dark,
+                    accent,
+                    cx,
+                ))
                 .child(
                     button(text.code_submit, true)
                         .id("code-submit")
                         .mt(px(14.))
-                        .when(code.len() != 6 || *submitting, |s| {
-                            s.opacity(0.45).cursor_default()
-                        })
-                        .when(code.len() == 6 && !*submitting, |s| {
+                        .when(!ready, |s| s.opacity(0.45).cursor_default())
+                        .when(ready, |s| {
                             s.on_click(cx.listener(|this, _, _, cx| this.submit_code(cx)))
                         }),
                 )
@@ -825,7 +791,6 @@ impl Render for Login {
         } else {
             self.scramble = None;
         }
-        let maximized = window.is_maximized();
         let mut root = div()
             .size_full()
             .track_focus(&self.focus)
@@ -886,7 +851,7 @@ impl Render for Login {
                             .h_full()
                             .overflow_hidden()
                             .child(
-                                self.content(theme, maximized, width, frame, cx)
+                                self.content(theme, window, frame, cx)
                                     .absolute()
                                     .top_0()
                                     .left(-left)
@@ -898,7 +863,7 @@ impl Render for Login {
             }
             self.theme_changed = None;
         }
-        root.child(self.content(dark, maximized, window.viewport_size().width, frame, cx))
+        root.child(self.content(dark, window, frame, cx))
     }
 }
 
