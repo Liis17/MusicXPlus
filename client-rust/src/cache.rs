@@ -79,7 +79,14 @@ impl Snapshot {
             (Some(old), Some(new)) => {
                 usize::try_from(fresh.len() as i128 + old as i128 - new as i128).ok()?
             }
-            (None, None) if self.tracks.starts_with(fresh) => fresh.len(),
+            (None, None)
+                if self
+                    .tracks
+                    .get(..fresh.len())
+                    .is_some_and(|prefix| crate::library::same_tracks(prefix, fresh)) =>
+            {
+                fresh.len()
+            }
             _ => return None,
         };
         let prefix = self.tracks.get(..cut)?;
@@ -108,6 +115,7 @@ mod tests {
     fn tracks(range: std::ops::Range<i64>) -> Vec<Track> {
         range
             .map(|id| Track {
+                sources: Vec::new(),
                 owner_id: Some(-22),
                 id: Some(id),
                 duration: None,

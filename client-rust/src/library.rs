@@ -13,7 +13,7 @@ use std::{
     time::Duration,
 };
 
-const PAGE_SIZE: usize = 250;
+pub const PAGE_SIZE: usize = 250;
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Refresh {
@@ -44,6 +44,9 @@ pub struct Album {
 
 #[derive(Deserialize, Serialize, Clone, PartialEq)]
 pub struct Track {
+    // Temporary URLs are only valid in the current session. Never persist them in SQLite.
+    #[serde(skip)]
+    pub sources: Vec<crate::media_cache::Source>,
     #[serde(default, deserialize_with = "thumbnail")]
     pub thumb: Option<String>,
     pub id: Option<i64>,
@@ -61,7 +64,7 @@ fn thumbnail<'de, D: serde::Deserializer<'de>>(
     let photo = serde_json::Value::deserialize(deserializer)?;
     let address = photo
         .as_str()
-        .filter(|url| image_url(url).is_some())
+        .filter(|url| cdn_url(url).is_some())
         .or_else(|| {
             [
                 "photo_135",
@@ -73,12 +76,16 @@ fn thumbnail<'de, D: serde::Deserializer<'de>>(
             ]
             .into_iter()
             .filter_map(|key| photo.get(key)?.as_str())
-            .find(|url| image_url(url).is_some())
+            .find(|url| cdn_url(url).is_some())
         });
     Ok(address.map(str::to_owned))
 }
 
 impl Track {
+    pub fn key(&self) -> Option<(i64, i64)> {
+        Some((self.owner_id?, self.id?))
+    }
+
     pub fn artwork(&self) -> Option<&str> {
         self.album
             .as_ref()
@@ -259,9 +266,18 @@ impl Library {
         + 'static
         + use<>,
     > {
-        let method = Method::Tracks(self.user_id, self.next?);
+        Some(self.page_request(lang, self.next?))
+    }
+
+    pub fn page_request(
+        &self,
+        lang: &'static str,
+        offset: usize,
+    ) -> impl Fn(&crate::auth::Session) -> Result<Arc<Vec<Track>>, Error> + Clone + Send + 'static + use<>
+    {
+        let method = Method::Tracks(self.user_id, offset);
         let client = self.client.clone();
-        Some(move |session: &crate::auth::Session| {
+        move |session: &crate::auth::Session| {
             parse_tracks(request(
                 &client,
                 &session.access_token,
@@ -269,7 +285,7 @@ impl Library {
                 lang,
                 method,
             )?)
-        })
+        }
     }
 
     pub fn append_page(&mut self, result: Result<Arc<Vec<Track>>, Error>) {
@@ -285,7 +301,11 @@ impl Library {
                     self.page_error = Some(Error::InvalidResponse);
                 }
             }
-            Ok(page) if page.len() == PAGE_SIZE && tracks.ends_with(&page) => {
+            Ok(page)
+                if page.len() == PAGE_SIZE
+                    && tracks.len() >= page.len()
+                    && same_tracks(&tracks[tracks.len() - page.len()..], &page) =>
+            {
                 self.next = None;
                 self.page_error = Some(Error::InvalidResponse);
             }
@@ -296,6 +316,14 @@ impl Library {
             }
         }
     }
+}
+
+pub fn same_tracks(a: &[Track], b: &[Track]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b).all(|(x, y)| match x.key() {
+            Some(key) => Some(key) == y.key(),
+            None => x == y,
+        })
 }
 
 fn build_request(
@@ -387,7 +415,7 @@ fn response(mut body: serde_json::Value) -> Result<serde_json::Value, Error> {
         .ok_or(Error::InvalidResponse)
 }
 
-fn image_url(address: &str) -> Option<Url> {
+pub(crate) fn cdn_url(address: &str) -> Option<Url> {
     let url = Url::parse(address).ok()?;
     let host = url.host_str()?;
     if url.scheme() != "https"
@@ -400,6 +428,11 @@ fn image_url(address: &str) -> Option<Url> {
             "userapi.com",
             "vkuserphoto.ru",
             "vk-cdn.net",
+            "vkuseraudio.net",
+            "vkuseraudio.ru",
+            "vkuseraudio.com",
+            "vkusercdn.ru",
+            "vkusercdn.net",
         ]
         .iter()
         .any(|domain| host == *domain || host.ends_with(&format!(".{domain}")))
@@ -409,22 +442,27 @@ fn image_url(address: &str) -> Option<Url> {
     Some(url)
 }
 
-pub fn public_image(client: &Client, address: &str, size: u32) -> Option<Arc<RenderImage>> {
-    let url = image_url(address)?;
+fn public_image(client: &Client, address: &str, size: u32) -> Option<Arc<RenderImage>> {
+    decode_image(&image_bytes(client, address)?.0, size)
+}
+
+pub fn image_bytes(client: &Client, address: &str) -> Option<(Vec<u8>, bool)> {
+    let url = cdn_url(address)?;
     // Fetch the public image separately. Never attach the session token to a CDN request.
     let response = client.get(url).send().ok()?;
     if !response.status().is_success() {
         return None;
     }
+    let cacheable = crate::media_cache::cacheable(&response);
     let mut bytes = Vec::new();
     response
-        .take(4 * 1024 * 1024)
+        .take(4 * 1024 * 1024 + 1)
         .read_to_end(&mut bytes)
         .ok()?;
-    decode_image(&bytes, size)
+    (bytes.len() <= 4 * 1024 * 1024).then_some((bytes, cacheable))
 }
 
-fn decode_image(bytes: &[u8], size: u32) -> Option<Arc<RenderImage>> {
+pub fn decode_image(bytes: &[u8], size: u32) -> Option<Arc<RenderImage>> {
     let mut reader = ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
         .ok()?;
@@ -456,9 +494,17 @@ fn parse_tracks(body: serde_json::Value) -> Result<Arc<Vec<Track>>, Error> {
         .get_mut("items")
         .ok_or(Error::InvalidResponse)?
         .take();
-    serde_json::from_value::<Vec<Track>>(items)
-        .map(Arc::new)
-        .map_err(|_| Error::InvalidResponse)
+    let serde_json::Value::Array(items) = items else {
+        return Err(Error::InvalidResponse);
+    };
+    let mut tracks = Vec::with_capacity(items.len());
+    for item in items {
+        let sources = crate::media_cache::sources(&item);
+        let mut track: Track = serde_json::from_value(item).map_err(|_| Error::InvalidResponse)?;
+        track.sources = sources;
+        tracks.push(track);
+    }
+    Ok(Arc::new(tracks))
 }
 
 #[cfg(test)]
@@ -677,6 +723,22 @@ mod tests {
             parse_tracks(json!({"response":{}})).err(),
             Some(Error::InvalidResponse)
         );
+    }
+
+    #[test]
+    fn playback_addresses_stay_out_of_the_sqlite_snapshot() {
+        let tracks = parse_tracks(json!({"response":{"items":[{
+            "owner_id": 3, "id": 8, "artist":"A", "title":"Song",
+            "url":"https://audio.vkuseraudio.net/sample.mp3?temporary=one",
+            "audio_streams":[{"type":"hls_ts","url":"https://cdn.vk.com/sample.m3u8?temporary=two"}]
+        }]}}))
+        .unwrap();
+        assert_eq!(tracks[0].sources.len(), 2);
+        let json = serde_json::to_string(tracks.as_ref()).unwrap();
+        assert!(!json.contains("temporary") && !json.contains("https:"));
+        let cached: Vec<Track> = serde_json::from_str(&json).unwrap();
+        assert!(cached[0].sources.is_empty());
+        assert!(same_tracks(&tracks, &cached));
     }
 
     #[test]

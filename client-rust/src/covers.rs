@@ -1,4 +1,4 @@
-use crate::{Login, library};
+use crate::{Login, media_cache};
 use gpui::{App, RenderImage, WeakEntity};
 use reqwest::blocking::Client;
 use std::{
@@ -55,14 +55,25 @@ impl Covers {
         let client = client.clone();
         cx.spawn(async move |cx| {
             let (url, image) = smol::unblock(move || {
-                let image = library::public_image(&client, &url, 96);
+                let image = media_cache::cover(&client, &url);
                 (url, image)
             })
             .await;
             let Some(cache) = cache.upgrade() else { return };
-            let _ = view.update(cx, |_, cx| {
+            let _ = view.update(cx, |this, cx| {
                 let mut images = cache.borrow_mut();
                 images.pending.remove(&url);
+                if image.is_some()
+                    && this
+                        .desktop
+                        .player
+                        .queue
+                        .current()
+                        .and_then(|t| t.artwork())
+                        == Some(url.as_str())
+                {
+                    this.sync_player_cover(cx);
+                }
                 images.ready.push_front((url, image));
                 if images.ready.len() > CAPACITY
                     && let Some((_, Some(old))) = images.ready.pop_back()

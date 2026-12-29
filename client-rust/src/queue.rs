@@ -1,0 +1,128 @@
+use crate::library::Track;
+use std::sync::Arc;
+
+// Keep a snapshot of the list the listener picked. Searching or changing tabs
+// afterwards must not change the meaning of Previous and Next.
+#[derive(Default)]
+pub struct Queue {
+    pub tracks: Arc<Vec<Track>>,
+    pub order: Vec<usize>,
+    pub cursor: usize,
+    pub shuffled: bool,
+    follow_pages: bool,
+}
+
+impl Queue {
+    pub fn start(
+        &mut self,
+        tracks: Arc<Vec<Track>>,
+        indices: Vec<usize>,
+        cursor: usize,
+        follow_pages: bool,
+    ) {
+        self.tracks = tracks;
+        self.order = indices;
+        self.cursor = cursor;
+        self.follow_pages = follow_pages;
+        if self.shuffled {
+            self.shuffle_from_current();
+        }
+    }
+
+    pub fn current(&self) -> Option<&Track> {
+        self.tracks.get(*self.order.get(self.cursor)?)
+    }
+
+    pub fn has_next(&self) -> bool {
+        self.cursor + 1 < self.order.len()
+    }
+
+    pub fn select(&mut self, position: usize) -> bool {
+        if position >= self.order.len() {
+            return false;
+        }
+        self.cursor = position;
+        true
+    }
+
+    pub fn shuffle(&mut self, enabled: bool) {
+        if self.shuffled == enabled {
+            return;
+        }
+        self.shuffled = enabled;
+        if enabled {
+            self.shuffle_from_current();
+        } else if let Some(&current) = self.order.get(self.cursor) {
+            // All source selections follow the original library index, including
+            // artist/album/search results. Distinct occurrences keep distinct indices.
+            self.order.sort_unstable();
+            self.cursor = self.order.binary_search(&current).unwrap();
+        }
+    }
+
+    fn shuffle_from_current(&mut self) {
+        if self.order.len() > 1 {
+            self.order.swap(0, self.cursor);
+            fastrand::shuffle(&mut self.order[1..]);
+            self.cursor = 0;
+        }
+    }
+
+    pub fn extend(&mut self, tracks: &Arc<Vec<Track>>) {
+        if !self.follow_pages || tracks.len() <= self.tracks.len() {
+            return;
+        }
+        self.order.extend(self.tracks.len()..tracks.len());
+        self.tracks = tracks.clone();
+        if self.shuffled {
+            fastrand::shuffle(&mut self.order[self.cursor + 1..]);
+        }
+    }
+
+    pub fn detach(&mut self) {
+        self.follow_pages = false;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tracks(n: usize) -> Arc<Vec<Track>> {
+        let track: Track =
+            serde_json::from_str(r#"{"artist":"A","title":"B","owner_id":2,"id":9}"#).unwrap();
+        Arc::new(vec![track; n])
+    }
+
+    #[test]
+    fn shuffle_preserves_selected_occurrence_and_restores_filtered_order() {
+        let mut q = Queue::default();
+        q.start(tracks(10), vec![0, 2, 4, 7, 9], 2, false);
+        q.shuffle(true);
+        assert_eq!(q.order[0], 4);
+        assert!(q.select(3));
+        let current = q.order[3];
+        q.extend(&tracks(20));
+        q.shuffle(false);
+        assert_eq!(q.order, [0, 2, 4, 7, 9]);
+        assert_eq!(q.order[q.cursor], current);
+        assert!(!q.select(5));
+        assert!(q.select(4) && !q.has_next());
+    }
+
+    #[test]
+    fn pagination_only_shuffles_the_unplayed_tail() {
+        let mut q = Queue::default();
+        q.shuffle(true);
+        q.start(tracks(4), (0..4).collect(), 3, true);
+        assert_eq!(q.order[0], 3);
+        q.select(2);
+        let heard = q.order[..3].to_owned();
+        q.extend(&tracks(12));
+        assert_eq!(&q.order[..3], heard);
+        q.detach();
+        q.extend(&tracks(15));
+        q.shuffle(false);
+        assert_eq!(q.order, (0..12).collect::<Vec<_>>());
+    }
+}

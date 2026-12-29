@@ -17,7 +17,8 @@ serde_json = "1"
 smol = "2"
 raw-window-handle = "0.6"
 windows = { version = "0.62", features = [
-    "Foundation", "UI_ViewManagement", "Win32_Security_Credentials", "Win32_System_LibraryLoader",
+    "Foundation", "Media_Core", "Media_Playback", "Storage_Streams", "UI_ViewManagement",
+    "Win32_Security_Credentials", "Win32_System_LibraryLoader",
     "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging",
 ] }
 rusqlite = { version = "0.40.2", features = ["bundled"] }

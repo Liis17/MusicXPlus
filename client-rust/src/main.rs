@@ -1,5 +1,6 @@
 #![windows_subsystem = "windows"]
 
+mod audio;
 mod auth;
 mod cache;
 mod covers;
@@ -7,8 +8,11 @@ mod credentials;
 mod desktop;
 mod i18n;
 mod library;
+mod media_cache;
 mod otp;
+mod player;
 mod qr;
+mod queue;
 mod renewal;
 mod scramble;
 mod scroll;
@@ -242,6 +246,9 @@ impl Login {
                         return false;
                     };
                     lib.append_page(result);
+                    if let Ok(tracks) = &lib.tracks {
+                        this.desktop.player.extend_queue(tracks);
+                    }
                     Self::save_library(lib, cx);
                     cx.notify();
                     lib.page_error.is_none() && lib.next.is_some()
@@ -255,6 +262,7 @@ impl Login {
 
     fn prepare(&mut self, refresh: library::Refresh, cx: &mut Context<Self>) {
         self.pages = None;
+        self.desktop.player.queue.detach();
         let Some(session) = self.session.clone() else {
             self.start_qr(false, cx);
             return;
@@ -274,7 +282,10 @@ impl Login {
             let _ = view.update(cx, |this, cx| {
                 match result {
                     Ok(library) => this.signed_in(library, cx),
-                    Err(error) => this.state = State::Failed(error),
+                    Err(error) => {
+                        this.desktop.reset();
+                        this.state = State::Failed(error);
+                    }
                 }
                 cx.notify();
             });
@@ -474,6 +485,15 @@ impl Login {
 
     fn key(&mut self, event: &gpui::KeyDownEvent, cx: &mut Context<Self>) {
         if matches!(self.state, State::SignedIn(_)) {
+            if event.keystroke.key == "space"
+                && event.keystroke.modifiers == Default::default()
+                && !self.desktop.editing_search()
+            {
+                if !event.is_held {
+                    self.control(audio::Action::Toggle, cx);
+                }
+                return;
+            }
             self.desktop.key(event, cx);
             return;
         }
@@ -911,6 +931,7 @@ impl Render for Login {
 }
 
 fn main() {
+    media_cache::init();
     gpui_platform::application().run(|cx: &mut App| {
         cx.on_action(|_: &Quit, cx| cx.quit());
         cx.bind_keys([

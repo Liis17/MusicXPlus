@@ -1,5 +1,6 @@
 use crate::{
     Language, Login,
+    audio::Action,
     i18n::Strings,
     library::{Library, Track},
     scramble, tray,
@@ -8,10 +9,14 @@ use gpui::{Context, Div, FontWeight, Pixels, Rgba, div, prelude::*, px, rgb, rgb
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fs, path::PathBuf, time::Instant};
 
+#[path = "player_ui.rs"]
+mod player_ui;
+
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
 enum Page {
     #[default]
     Music,
+    Queue,
     Profile,
     Settings,
 }
@@ -78,6 +83,8 @@ impl Navigation {
 #[derive(Default)]
 pub struct Desktop {
     pub covers: crate::covers::Covers,
+    pub player: crate::player::Player,
+    sliders: player_ui::Sliders,
     nav: Navigation,
     collapse: Transition,
     prefs: Preferences,
@@ -126,6 +133,8 @@ impl Desktop {
         !self.prefs.disable_animations
     }
     pub fn reset(&mut self) {
+        self.player = Default::default();
+        self.sliders = Default::default();
         self.nav = Navigation::default();
         self.collapse = Transition::default();
         self.account = 0;
@@ -143,6 +152,20 @@ impl Desktop {
             ..Default::default()
         };
         self.nav.page_entry.begin(1., 0., animate);
+        self.reveal_queue_track();
+    }
+
+    pub fn reveal_queue_track(&self) {
+        if self.nav.page == Page::Queue && self.player.queue.current().is_some() {
+            self.nav
+                .scroll
+                .handle
+                .scroll_to_item(self.player.queue.cursor, gpui::ScrollStrategy::Nearest);
+        }
+    }
+
+    pub fn editing_search(&self) -> bool {
+        self.nav.search.active
     }
 
     fn select_tab(&mut self, tab: Tab) {
@@ -404,6 +427,12 @@ impl Desktop {
                 "\u{e8d6}",
                 if t.dark { 0x68ccff } else { 0x0078d4 },
             ))
+            .child(nav(
+                Page::Queue,
+                s.queue,
+                "\u{e8fd}",
+                if t.dark { 0xb7a1ff } else { 0x7957c6 },
+            ))
             .child(div().flex_1())
             .child(nav(
                 Page::Settings,
@@ -413,10 +442,12 @@ impl Desktop {
             ));
         let title = match self.nav.page {
             Page::Music => s.music,
+            Page::Queue => s.queue,
             Page::Profile => s.profile,
             Page::Settings => s.app,
         };
-        let music = self.nav.page == Page::Music;
+        let queue = self.nav.page == Page::Queue;
+        let music = self.nav.page == Page::Music || queue;
         let inset = px(if t.small { 12. } else { 32. });
         let header = div()
             .flex()
@@ -432,7 +463,20 @@ impl Desktop {
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(t.label(title)),
             )
-            .when(music && lib.page_error.is_some(), |d| {
+            .when(queue && !self.player.queue.order.is_empty(), |d| {
+                let on = self.player.queue.shuffled;
+                d.child(
+                    t.button(s.shuffle)
+                        .id("shuffle-queue")
+                        .gap(px(8.))
+                        .child(icon("\u{e8b1}", 15.))
+                        .when(on, |b| b.bg(t.accent.opacity(0.16)).text_color(t.accent))
+                        .on_click(
+                            cx.listener(move |a, _, _, cx| a.control(Action::Shuffle(!on), cx)),
+                        ),
+                )
+            })
+            .when(!queue && music && lib.page_error.is_some(), |d| {
                 d.when(!t.narrow, |d| {
                     let message = if lib.page_error == Some(crate::library::Error::InvalidToken) {
                         s.invalid
@@ -487,11 +531,16 @@ impl Desktop {
             .size_full()
             .pt(px(crate::DESKTOP_TITLE_HEIGHT))
             .flex()
+            .flex_col()
             .font_family("Segoe UI")
             .text_size(px(14.))
             .line_height(px(20.))
             .text_color(t.ink)
             .on_mouse_move(cx.listener(|a, event: &gpui::MouseMoveEvent, _, cx| {
+                if a.desktop.sliders.dragging() {
+                    a.drag_slider(event.position.x, event.pressed_button.is_none(), cx);
+                    return;
+                }
                 let nav = &mut a.desktop.nav;
                 if event.pressed_button != Some(gpui::MouseButton::Left) {
                     nav.end_drag();
@@ -504,24 +553,32 @@ impl Desktop {
             }))
             .on_mouse_up(
                 gpui::MouseButton::Left,
-                cx.listener(|a, _, _, _| a.desktop.nav.end_drag()),
+                cx.listener(|a, e: &gpui::MouseUpEvent, _, cx| {
+                    a.desktop.nav.end_drag();
+                    a.drag_slider(e.position.x, true, cx);
+                }),
             )
             .on_mouse_up_out(
                 gpui::MouseButton::Left,
-                cx.listener(|a, _, _, _| a.desktop.nav.end_drag()),
+                cx.listener(|a, e: &gpui::MouseUpEvent, _, cx| {
+                    a.desktop.nav.end_drag();
+                    a.drag_slider(e.position.x, true, cx);
+                }),
             )
-            .child(side)
             .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .rounded_tl(px(10.))
-                    .bg(rgba(if t.dark { 0xffffff06 } else { 0xffffff55 }))
-                    .child(content),
+                div().flex().flex_1().min_h_0().child(side).child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .rounded_tl(px(10.))
+                        .bg(rgba(if t.dark { 0xffffff06 } else { 0xffffff55 }))
+                        .child(content),
+                ),
             )
+            .child(self.mini_player(lib, t, s, cx))
     }
 
     pub fn title_menu(&self, t: Theme, cx: &mut Context<Login>) -> Div {
@@ -882,6 +939,10 @@ struct Row {
 }
 impl Desktop {
     fn rows(&self, tracks: &[Track]) -> Vec<Row> {
+        self.collect_rows(tracks, true)
+    }
+
+    fn collect_rows(&self, tracks: &[Track], group_results: bool) -> Vec<Row> {
         let n = &self.nav;
         let query = n.search.text.trim().to_lowercase();
         let mut rows = Vec::new();
@@ -899,7 +960,7 @@ impl Desktop {
             {
                 continue;
             }
-            if n.tab != Tab::Tracks {
+            if n.tab != Tab::Tracks && (group_results || n.group.is_some()) {
                 let Some((id, _)) = group(track, n.tab) else {
                     continue;
                 };
@@ -1036,7 +1097,13 @@ impl Desktop {
                         }))
                 }),
             );
-        let body = div().flex_1().min_h_0().flex().flex_col().child(tabs);
+        let queue = n.page == Page::Queue;
+        let body = div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .when(!queue, |d| d.child(tabs));
         let pane = div()
             .flex_1()
             .min_h_0()
@@ -1077,7 +1144,11 @@ impl Desktop {
                 .child(icon("\u{e8d6}", 30.).text_color(t.accent))
                 .child(t.label(caption))
         };
-        let Ok(tracks) = &lib.tracks else {
+        let tracks = if queue {
+            &self.player.queue.tracks
+        } else if let Ok(tracks) = &lib.tracks {
+            tracks
+        } else {
             return body.child(
                 pane.child(
                     center(message)
@@ -1086,10 +1157,21 @@ impl Desktop {
                 ),
             );
         };
-        let rows = self.rows(tracks);
+        let rows = if queue {
+            self.player
+                .queue
+                .order
+                .iter()
+                .map(|&index| Row { index, count: 1 })
+                .collect()
+        } else {
+            self.rows(tracks)
+        };
         let count = rows.len();
         body.child(if rows.is_empty() {
-            pane.child(center(if tracks.is_empty() {
+            pane.child(center(if queue {
+                s.empty_queue
+            } else if tracks.is_empty() {
                 s.empty
             } else if !n.search.text.is_empty() {
                 s.no_results
@@ -1106,12 +1188,23 @@ impl Desktop {
             let smooth = self.animations();
             let covers = self.covers.clone();
             let client = lib.client.clone();
+            let selected = self
+                .player
+                .queue
+                .order
+                .get(self.player.queue.cursor)
+                .copied();
+            let current = self.player.queue.current().and_then(Track::key);
+            let playing = self.player.playing();
             let list_id = (n.page as usize) * 10 + (tab as usize) * 2 + usize::from(grouped);
             let list = gpui::uniform_list(("tracks", list_id), count, move |range, _, cx| {
                 range
                     .map(|i| {
                         let row = &rows[i];
                         let track = &tracks[row.index];
+                        let active = !grouped
+                            && selected == Some(row.index)
+                            && (queue || current == track.key());
                         let album = track
                             .album
                             .as_ref()
@@ -1138,6 +1231,7 @@ impl Desktop {
                             .gap(px(if t.small { 8. } else { 14. }))
                             .rounded(px(5.))
                             .when(i % 2 == 0, |d| d.bg(t.card.opacity(0.4)))
+                            .when(active, |d| d.bg(t.accent.opacity(0.12)))
                             .hover(move |d| d.bg(t.hover));
                         let title = if grouped {
                             group(track, tab).unwrap().1
@@ -1177,6 +1271,7 @@ impl Desktop {
                                     div()
                                         .truncate()
                                         .font_weight(FontWeight::SEMIBOLD)
+                                        .when(active, |d| d.text_color(t.accent))
                                         .child(title),
                                 )
                                 .when(artist && (!compact || t.small), |d| {
@@ -1218,17 +1313,36 @@ impl Desktop {
                                 .duration
                                 .map(|d| format!("{}:{:02}", d / 60, d % 60))
                                 .unwrap_or_default();
-                            line.when(!t.small, |d| {
-                                d.child(
+                            let index = row.index;
+                            line.cursor_pointer()
+                                .when(!t.small, |d| {
+                                    d.child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_color(t.muted)
+                                            .child(album.to_owned()),
+                                    )
+                                })
+                                .child(div().w(px(16.)).flex_shrink_0().when(active, |d| {
+                                    d.child(
+                                        icon(if playing { "\u{e995}" } else { "\u{e769}" }, 14.)
+                                            .text_color(t.accent),
+                                    )
+                                }))
+                                .child(
                                     div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .truncate()
+                                        .w(px(42.))
+                                        .flex_shrink_0()
+                                        .text_right()
                                         .text_color(t.muted)
-                                        .child(album.to_owned()),
+                                        .text_size(px(13.))
+                                        .child(duration),
                                 )
-                            })
-                            .child(div().text_color(t.muted).text_size(px(13.)).child(duration))
+                                .on_click(move |_, _, cx| {
+                                    let _ = view.update(cx, |app, cx| app.choose_track(index, cx));
+                                })
                         }
                     })
                     .collect()
@@ -1301,6 +1415,10 @@ mod tests {
         let mut d = Desktop::default();
         d.nav.tab = Tab::Artists;
         assert_eq!(d.rows(&tracks).len(), 2);
+        d.nav.search.text = "ГРУП".to_owned();
+        assert_eq!(d.rows(&tracks).len(), 1);
+        assert_eq!(d.collect_rows(&tracks, false).len(), 2);
+        d.nav.search.text.clear();
         d.nav.group = group(&tracks[0], Tab::Artists);
         assert_eq!(d.rows(&tracks).len(), 2);
         d.nav.group = None;
