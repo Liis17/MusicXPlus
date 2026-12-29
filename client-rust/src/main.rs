@@ -143,10 +143,11 @@ impl Login {
         };
         let token = session.access_token.clone();
         let user_id = session.user_id;
+        let lang = self.language.code();
         self.task = None;
         self.state = State::Preparing(Instant::now());
         self.task = Some(cx.spawn(async move |view, cx| {
-            let result = smol::unblock(move || library::prepare(&token, user_id)).await;
+            let result = smol::unblock(move || library::prepare(&token, user_id, lang)).await;
             let retry_qr = view
                 .update(cx, |this, cx| {
                     match result {
@@ -265,16 +266,20 @@ impl Login {
                     }
                     Ok(auth::Poll::Confirmed(session)) => {
                         let saved = session.clone();
-                        let _ = view.update(cx, |this, cx| {
+                        let Ok(lang) = view.update(cx, |this, cx| {
                             this.session = Some(saved);
                             this.state = State::Preparing(Instant::now());
                             cx.notify();
-                        });
+                            this.language.code()
+                        }) else {
+                            break;
+                        };
                         let to_save = session.clone();
                         let _ = smol::unblock(move || credentials::save(&to_save)).await;
                         let token = session.access_token.clone();
                         let user_id = session.user_id;
-                        let result = smol::unblock(move || library::prepare(&token, user_id)).await;
+                        let result =
+                            smol::unblock(move || library::prepare(&token, user_id, lang)).await;
                         let _ = view.update(cx, |this, cx| {
                             this.state = match result {
                                 Ok(library) => State::SignedIn(library),
@@ -476,19 +481,33 @@ impl Login {
             State::Otp { error: true, .. } => text.code_error,
             State::Otp { .. } => text.code_hint,
             State::Failed(Error::InvalidToken) => text.invalid,
-            State::Failed(Error::Restricted | Error::Unsupported) => text.denied,
-            State::Failed(Error::Unavailable) => text.network,
+            State::Failed(Error::Vk(3 | 7 | 15 | 201) | Error::Http(403)) => text.denied,
+            State::Failed(Error::Vk(8)) => text.bad_request,
+            State::Failed(Error::InvalidResponse) => text.bad_response,
+            State::Failed(Error::Unavailable | Error::Vk(_) | Error::Http(_)) => text.network,
             State::Failed(Error::Timeout) => text.timeout,
             State::Preparing(_) => text.media,
             State::SignedIn(library) => match &library.tracks {
                 Ok(tracks) if tracks.is_empty() => text.empty,
                 Ok(_) => text.tracks,
                 Err(Error::InvalidToken) => text.invalid,
-                Err(Error::Unsupported) => text.unsupported,
-                Err(Error::Restricted) => text.restricted,
+                Err(Error::Vk(3)) => text.unsupported,
+                Err(Error::Vk(7 | 15 | 201) | Error::Http(403)) => text.restricted,
+                Err(Error::Vk(8)) => text.bad_request,
+                Err(Error::InvalidResponse) => text.bad_response,
                 Err(Error::Timeout) => text.timeout,
-                Err(Error::Unavailable) => text.unavailable,
+                Err(Error::Unavailable | Error::Vk(_) | Error::Http(_)) => text.unavailable,
             },
+        };
+        let (method, error, total) = match &self.state {
+            State::Failed(error) => ("users.get", Some(error), None),
+            State::SignedIn(library) => ("audio.get", library.tracks.as_ref().err(), library.total),
+            _ => ("", None, None),
+        };
+        let detail = match error {
+            Some(Error::Vk(code)) => Some(format!("{method} · VK {code}")),
+            Some(Error::Http(status)) => Some(format!("{method} · HTTP {status}")),
+            _ => None,
         };
         let progress = |started: Instant| {
             let phase = (started.elapsed().as_secs_f32() / 1.4).fract();
@@ -570,7 +589,10 @@ impl Login {
                     .mt(px(8.))
                     .text_center()
                     .text_color(secondary)
-                    .child(animated(message)),
+                    .when(total.is_none_or(|n| n == 0) || error.is_some(), |s| {
+                        s.child(animated(message))
+                    })
+                    .when_some(detail, |s, detail| s.child(div().child(detail))),
             );
         let card = match &self.state {
             State::LoadingQr(started) | State::Preparing(started) => card.child(progress(*started)),
@@ -657,6 +679,16 @@ impl Login {
                 )
             }
             State::SignedIn(library) => card
+                .when_some(total.filter(|n| *n > 0), |card, total| {
+                    card.child(
+                        div()
+                            .mt(px(8.))
+                            .flex()
+                            .gap(px(8.))
+                            .child(animated(text.tracks))
+                            .child(total.to_string()),
+                    )
+                })
                 .when_some(
                     library
                         .tracks

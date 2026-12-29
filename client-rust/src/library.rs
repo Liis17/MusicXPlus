@@ -15,6 +15,7 @@ use std::{
 pub struct Library {
     pub name: String,
     pub avatar: Option<Arc<RenderImage>>,
+    pub total: Option<u64>,
     pub tracks: Result<Arc<[Track]>, Error>,
 }
 
@@ -27,8 +28,9 @@ pub struct Track {
 #[derive(Debug, PartialEq, Clone, Copy)]
 pub enum Error {
     InvalidToken,
-    Restricted,
-    Unsupported,
+    Vk(u64),
+    Http(u16),
+    InvalidResponse,
     Timeout,
     Unavailable,
 }
@@ -39,11 +41,26 @@ struct Profile {
     first_name: String,
     last_name: String,
     photo_200: Option<String>,
+    photo_max_orig: Option<String>,
+    photo_100: Option<String>,
+}
+
+impl Profile {
+    fn photos(&self) -> impl Iterator<Item = &str> {
+        [
+            self.photo_200.as_deref(),
+            self.photo_max_orig.as_deref(),
+            self.photo_100.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .filter(|url| !url.is_empty())
+    }
 }
 
 fn parse_profile(body: serde_json::Value) -> Result<Profile, Error> {
     let profiles: Vec<Profile> =
-        serde_json::from_value(response(body)?).map_err(|_| Error::Unavailable)?;
+        serde_json::from_value(response(body)?).map_err(|_| Error::InvalidResponse)?;
     let [profile]: [Profile; 1] = profiles.try_into().map_err(|_| Error::InvalidToken)?;
     if profile.id == 0 {
         return Err(Error::InvalidToken);
@@ -51,17 +68,19 @@ fn parse_profile(body: serde_json::Value) -> Result<Profile, Error> {
     Ok(profile)
 }
 
-pub fn prepare(token: &str, user_id: Option<u64>) -> Result<Library, Error> {
+pub fn prepare(token: &str, user_id: Option<u64>, lang: &str) -> Result<Library, Error> {
     let client = Client::builder()
+        .user_agent(concat!("MusicX+/", env!("CARGO_PKG_VERSION"), " (Windows)"))
         .timeout(Duration::from_secs(12))
         .no_proxy()
         .redirect(Policy::none())
         .build()
         .map_err(|_| Error::Unavailable)?;
-    let profile = parse_profile(request(&client, token, user_id, Method::Profile)?)?;
+    let call = |method| request(&client, token, lang, method);
+    let profile = parse_profile(call(Method::Profile(user_id))?)?;
     std::thread::scope(|scope| {
-        let photo = scope.spawn(|| avatar(&client, profile.photo_200.as_deref()?));
-        let tracks = request(&client, token, user_id, Method::Tracks).and_then(parse_tracks);
+        let photo = scope.spawn(|| profile.photos().find_map(|url| avatar(&client, url)));
+        let (total, tracks) = collection(profile.id, call);
         if matches!(tracks, Err(Error::InvalidToken)) {
             return Err(Error::InvalidToken);
         }
@@ -70,36 +89,69 @@ pub fn prepare(token: &str, user_id: Option<u64>) -> Result<Library, Error> {
                 .trim()
                 .to_owned(),
             avatar: photo.join().ok().flatten(),
+            total,
             tracks,
         })
     })
 }
 
 enum Method {
-    Profile,
-    Tracks,
+    Profile(Option<u64>),
+    Count(u64),
+    Tracks(u64),
+}
+
+fn collection(
+    owner: u64,
+    call: impl Fn(Method) -> Result<serde_json::Value, Error>,
+) -> (Option<u64>, Result<Arc<[Track]>, Error>) {
+    // A failed count must not hide a readable list, or vice versa.
+    let total = match call(Method::Count(owner)).and_then(response) {
+        Ok(value) => value.as_u64(),
+        Err(Error::InvalidToken) => return (None, Err(Error::InvalidToken)),
+        Err(_) => None,
+    };
+    if total == Some(0) {
+        return (total, Ok(Arc::from([])));
+    }
+    let tracks = call(Method::Tracks(owner))
+        .and_then(parse_tracks)
+        .and_then(|list| {
+            if total.is_some() && list.is_empty() {
+                Err(Error::InvalidResponse)
+            } else {
+                Ok(list)
+            }
+        });
+    (total, tracks)
 }
 
 fn build_request(
     client: &Client,
     token: &str,
-    user_id: Option<u64>,
+    lang: &str,
     method: Method,
 ) -> Result<Request, Error> {
     let mut params = vec![
         ("access_token", token.to_owned()),
-        ("v", "5.268".to_owned()),
+        ("v", "5.291".to_owned()),
+        ("lang", lang.to_owned()),
     ];
     let url = match method {
-        Method::Profile => {
+        Method::Profile(user_id) => {
             if let Some(user_id) = user_id {
                 params.push(("user_ids", user_id.to_string()));
             }
-            params.push(("fields", "photo_200".to_owned()));
+            params.push(("fields", "photo_200,photo_max_orig,photo_100".to_owned()));
             "https://api.vk.ru/method/users.get"
         }
-        Method::Tracks => {
-            params.extend([("offset", "0".to_owned()), ("count", "100".to_owned())]);
+        Method::Count(owner) => {
+            params.push(("owner_id", owner.to_string()));
+            "https://api.vk.ru/method/audio.getCount"
+        }
+        Method::Tracks(owner) => {
+            params.push(("owner_id", owner.to_string()));
+            params.extend([("offset", "0".to_owned()), ("count", "250".to_owned())]);
             "https://api.vk.ru/method/audio.get"
         }
     };
@@ -113,11 +165,11 @@ fn build_request(
 fn request(
     client: &Client,
     token: &str,
-    user_id: Option<u64>,
+    lang: &str,
     method: Method,
 ) -> Result<serde_json::Value, Error> {
     let result = client
-        .execute(build_request(client, token, user_id, method)?)
+        .execute(build_request(client, token, lang, method)?)
         .map_err(|e| {
             if e.is_timeout() {
                 Error::Timeout
@@ -128,27 +180,23 @@ fn request(
     if result.status() == reqwest::StatusCode::UNAUTHORIZED {
         return Err(Error::InvalidToken);
     }
-    if result.status() == reqwest::StatusCode::FORBIDDEN {
-        return Err(Error::Restricted);
-    }
     if !result.status().is_success() {
-        return Err(Error::Unavailable);
+        return Err(Error::Http(result.status().as_u16()));
     }
-    serde_json::from_reader(result.take(4 * 1024 * 1024)).map_err(|_| Error::Unavailable)
+    serde_json::from_reader(result.take(4 * 1024 * 1024)).map_err(|_| Error::InvalidResponse)
 }
 
 fn response(mut body: serde_json::Value) -> Result<serde_json::Value, Error> {
     if let Some(error) = body.get("error") {
         return Err(match error["error_code"].as_u64() {
             Some(5 | 1114 | 1117) => Error::InvalidToken,
-            Some(3) => Error::Unsupported,
-            Some(7 | 15 | 201) => Error::Restricted,
-            _ => Error::Unavailable,
+            Some(code) => Error::Vk(code),
+            None => Error::InvalidResponse,
         });
     }
     body.get_mut("response")
         .map(serde_json::Value::take)
-        .ok_or(Error::Unavailable)
+        .ok_or(Error::InvalidResponse)
 }
 
 fn avatar(client: &Client, address: &str) -> Option<Arc<RenderImage>> {
@@ -210,11 +258,11 @@ fn decode_avatar(bytes: &[u8]) -> Option<Arc<RenderImage>> {
 fn parse_tracks(body: serde_json::Value) -> Result<Arc<[Track]>, Error> {
     let items = response(body)?
         .get_mut("items")
-        .ok_or(Error::Unavailable)?
+        .ok_or(Error::InvalidResponse)?
         .take();
     serde_json::from_value::<Vec<Track>>(items)
         .map(Arc::from)
-        .map_err(|_| Error::Unavailable)
+        .map_err(|_| Error::InvalidResponse)
 }
 
 #[cfg(test)]
@@ -223,14 +271,105 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn vk_rejection_is_distinct_from_an_unreadable_list() {
+        let rejection =
+            parse_tracks(json!({"error":{"error_code":8,"error_msg":"Invalid request"}})).err();
+        let malformed = parse_tracks(json!({"response":{}})).err();
+        assert_eq!(rejection, Some(Error::Vk(8)));
+        assert_eq!(malformed, Some(Error::InvalidResponse));
+    }
+
+    #[test]
+    fn count_is_independent_of_track_access() {
+        let (total, tracks) = collection(42, |method| match method {
+            Method::Count(42) => Ok(json!({"response": 27})),
+            Method::Tracks(42) => Ok(json!({"error":{"error_code":8}})),
+            _ => panic!("wrong method or owner"),
+        });
+        assert_eq!(total, Some(27));
+        assert_eq!(tracks.err(), Some(Error::Vk(8)));
+
+        let (total, tracks) = collection(42, |method| match method {
+            Method::Count(42) => Err(Error::Http(503)),
+            Method::Tracks(42) => Ok(json!({"response":{"items":[{"artist":"A","title":"B"}]}})),
+            _ => panic!("wrong method or owner"),
+        });
+        assert_eq!(total, None);
+        assert_eq!(tracks.unwrap().len(), 1);
+    }
+
+    #[test]
+    fn reads_a_page_with_extra_fields_from_the_dotnet_audio_model() {
+        // Synthetic response with ResponseData.Items and Audio fields from MusicX.Core.
+        let body = r#"{"response":{"count":251,"items":[
+            {"id":1,"owner_id":42,"artist":"Группа","title":"Трек 1","duration":195,
+             "album":null,"main_artists":[{"name":"Группа"}]},
+            {"id":2,"owner_id":42,"artist":"B","title":"Two","subtitle":null}
+        ]}}"#;
+        let (total, tracks) = collection(42, |method| match method {
+            Method::Count(42) => Ok(json!({"response":251})),
+            Method::Tracks(42) => Ok(serde_json::from_reader(body.as_bytes()).unwrap()),
+            _ => unreachable!(),
+        });
+        let tracks = tracks.unwrap();
+        assert_eq!(total, Some(251));
+        assert_eq!(tracks.len(), 2);
+        assert_eq!(tracks[0].artist, "Группа");
+        assert_eq!(tracks[1].title, "Two");
+    }
+
+    #[test]
+    fn empty_library_needs_no_list_request() {
+        let (total, tracks) = collection(42, |method| {
+            assert!(matches!(method, Method::Count(42)));
+            Ok(json!({"response": 0}))
+        });
+        assert_eq!(total, Some(0));
+        assert!(tracks.unwrap().is_empty());
+    }
+
+    #[test]
+    fn nonempty_count_and_missing_items_do_not_report_an_empty_library() {
+        let (total, tracks) = collection(42, |method| match method {
+            Method::Count(_) => Ok(json!({"response": 1})),
+            Method::Tracks(_) => Ok(json!({"response":{"items":[]}})),
+            _ => unreachable!(),
+        });
+        assert_eq!(total, Some(1));
+        assert_eq!(tracks.err(), Some(Error::InvalidResponse));
+    }
+
+    #[test]
+    fn profile_uses_original_photo_when_the_thumbnail_is_missing() {
+        let profile = parse_profile(
+            json!({"response":[{"id":42,"first_name":"A","last_name":"B",
+            "photo_max_orig":"https://vk.ru/photo","photo_100":"https://vk.ru/small"}]}),
+        )
+        .unwrap();
+        assert_eq!(
+            profile.photos().collect::<Vec<_>>(),
+            ["https://vk.ru/photo", "https://vk.ru/small"]
+        );
+    }
+
+    #[test]
     fn token_is_only_in_the_form_body_for_vk_methods() {
         let client = Client::new();
         let token = "synthetic-token+value=";
         for (method, path, params) in [
-            (Method::Profile, "users.get", "user_ids=42&fields=photo_200"),
-            (Method::Tracks, "audio.get", "offset=0&count=100"),
+            (
+                Method::Profile(Some(42)),
+                "users.get",
+                "user_ids=42&fields=photo_200%2Cphoto_max_orig%2Cphoto_100",
+            ),
+            (Method::Count(42), "audio.getCount", "owner_id=42"),
+            (
+                Method::Tracks(42),
+                "audio.get",
+                "owner_id=42&offset=0&count=250",
+            ),
         ] {
-            let req = build_request(&client, token, Some(42), method).unwrap();
+            let req = build_request(&client, token, "en", method).unwrap();
             assert_eq!(req.method(), reqwest::Method::POST);
             assert_eq!(
                 req.url().as_str(),
@@ -240,7 +379,8 @@ mod tests {
             let body = req.body().unwrap().as_bytes().unwrap();
             assert_eq!(
                 body,
-                format!("access_token=synthetic-token%2Bvalue%3D&v=5.268&{params}").as_bytes()
+                format!("access_token=synthetic-token%2Bvalue%3D&v=5.291&lang=en&{params}")
+                    .as_bytes()
             );
         }
     }
@@ -277,15 +417,15 @@ mod tests {
         );
         assert_eq!(
             parse_tracks(json!({"error":{"error_code":3}})).err(),
-            Some(Error::Unsupported)
+            Some(Error::Vk(3))
         );
         assert_eq!(
             parse_tracks(json!({"error":{"error_code":15}})).err(),
-            Some(Error::Restricted)
+            Some(Error::Vk(15))
         );
         assert_eq!(
             parse_tracks(json!({"response":{}})).err(),
-            Some(Error::Unavailable)
+            Some(Error::InvalidResponse)
         );
     }
 

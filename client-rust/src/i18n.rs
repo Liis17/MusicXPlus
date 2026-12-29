@@ -29,6 +29,8 @@ pub struct Strings {
     pub unsupported: &'static str,
     pub restricted: &'static str,
     pub unavailable: &'static str,
+    pub bad_request: &'static str,
+    pub bad_response: &'static str,
     pub logout: &'static str,
     pub refresh: &'static str,
     pub retry: &'static str,
@@ -65,6 +67,8 @@ const RU: Strings = Strings {
     unsupported: "Метод загрузки треков недоступен для этого токена.",
     restricted: "VK не предоставил доступ к вашей музыке.",
     unavailable: "Не удалось загрузить треки из VK.",
+    bad_request: "VK отклонил запрос как некорректный.",
+    bad_response: "Не удалось прочитать ответ VK.",
     logout: "Выйти из MusicX+",
     refresh: "Обновить",
     retry: "Повторить",
@@ -101,6 +105,8 @@ const EN: Strings = Strings {
     unsupported: "The tracks method is unavailable for this token.",
     restricted: "VK denied access to your music.",
     unavailable: "Couldn’t load your tracks from VK.",
+    bad_request: "VK rejected the request as invalid.",
+    bad_response: "Couldn’t read the response from VK.",
     logout: "Sign out of MusicX+",
     refresh: "Refresh",
     retry: "Retry",
@@ -146,16 +152,17 @@ impl Language {
         }
     }
 
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Russian => "ru",
+            Self::English => "en",
+        }
+    }
+
     pub fn save(self) -> std::io::Result<()> {
         if let Some(path) = Self::path() {
             fs::create_dir_all(path.parent().unwrap())?;
-            fs::write(
-                path,
-                match self {
-                    Self::Russian => "ru",
-                    Self::English => "en",
-                },
-            )?;
+            fs::write(path, self.code())?;
         }
         Ok(())
     }
