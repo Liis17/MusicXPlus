@@ -295,6 +295,33 @@ impl Render for Login {
                     gpui::linear_color_stop(gpui::transparent_black(), front - 0.1),
                     gpui::linear_color_stop(old, front + 0.1),
                 ));
+                // The spectrum follows the same edge, behind the text and QR code.
+                let spectrum = [
+                    (-0.10, 0x48dbff00),
+                    (-0.06, 0x48dbff20),
+                    (-0.03, 0x698aff40),
+                    (0.00, 0xb478ff60),
+                    (0.03, 0xff78b840),
+                    (0.06, 0xffba6820),
+                    (0.10, 0xffba6800),
+                ];
+                for &[(a, from), (b, to)] in spectrum.array_windows() {
+                    let left = (width * (front + a)).round();
+                    let right = (width * (front + b)).round();
+                    root = root.child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .left(left)
+                            .w(right - left)
+                            .h_full()
+                            .bg(gpui::linear_gradient(
+                                90.,
+                                gpui::linear_color_stop(rgba(from), 0.),
+                                gpui::linear_color_stop(rgba(to), 1.),
+                            )),
+                    );
+                }
                 for (id, theme, left, right) in
                     [("new", dark, px(0.), split), ("old", !dark, split, width)]
                 {
