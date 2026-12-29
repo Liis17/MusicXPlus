@@ -6,7 +6,7 @@ use crate::{
 };
 use gpui::{Context, Div, FontWeight, Pixels, Rgba, div, prelude::*, px, rgb, rgba};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, fs, path::PathBuf};
+use std::{collections::BTreeMap, fs, path::PathBuf, time::Instant};
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
 enum Page {
@@ -26,17 +26,46 @@ enum Tab {
 #[serde(default)]
 struct Preferences {
     compact: bool,
-    hide_profile: bool,
     disable_animations: bool,
     quit_on_close: bool,
 }
+#[derive(Default)]
+struct Transition {
+    value: f32,
+    target: f32,
+    start: Option<(Instant, f32)>,
+}
+
+impl Transition {
+    fn begin(&mut self, from: f32, target: f32, animated: bool) {
+        self.value = if animated { from } else { target };
+        self.target = target;
+        self.start = (self.value != target).then(|| (Instant::now(), from));
+    }
+
+    fn advance(&mut self, now: Instant, duration: f32) -> bool {
+        let Some((start, from)) = self.start else {
+            return false;
+        };
+        let t = now.duration_since(start).as_secs_f32() / duration;
+        if t >= 1. {
+            self.value = self.target;
+            self.start = None;
+            return false;
+        }
+        self.value = self.target + (from - self.target) * (1. - t).powi(3);
+        true
+    }
+}
+
 #[derive(Default)]
 struct Navigation {
     page: Page,
     tab: Tab,
     group: Option<(String, String)>,
     search: crate::search::Search,
-    collapsed: bool,
+    page_entry: Transition,
+    tab_entry: Transition,
     language_menu: bool,
     scroll: crate::scroll::Scroll,
 }
@@ -50,6 +79,7 @@ impl Navigation {
 pub struct Desktop {
     pub covers: crate::covers::Covers,
     nav: Navigation,
+    collapse: Transition,
     prefs: Preferences,
     account: u64,
     save_error: bool,
@@ -96,6 +126,7 @@ impl Desktop {
     }
     pub fn reset(&mut self) {
         self.nav = Navigation::default();
+        self.collapse = Transition::default();
         self.account = 0;
     }
     pub fn open(&mut self, user: u64) {
@@ -105,12 +136,40 @@ impl Desktop {
         }
     }
     fn navigate(&mut self, page: Page) {
+        let animate = self.nav.page != page && self.animations();
         self.nav = Navigation {
             page,
-            collapsed: self.nav.collapsed,
             ..Default::default()
         };
+        self.nav.page_entry.begin(1., 0., animate);
     }
+
+    fn select_tab(&mut self, tab: Tab) {
+        let animate = self.animations();
+        let nav = &mut self.nav;
+        if tab != nav.tab {
+            let direction = if tab as usize > nav.tab as usize {
+                1.
+            } else {
+                -1.
+            };
+            nav.tab_entry.begin(direction, 0., animate);
+        }
+        nav.tab = tab;
+        nav.scroll = Default::default();
+        nav.group = None;
+        nav.search.active = false;
+    }
+
+    fn toggle_sidebar(&mut self) {
+        // Reverse from the last painted width, even on repeated clicks.
+        self.collapse.begin(
+            self.collapse.value,
+            1. - self.collapse.target,
+            self.animations(),
+        );
+    }
+
     pub fn key(&mut self, event: &gpui::KeyDownEvent, cx: &mut Context<Login>) {
         let n = &mut self.nav;
         let k = &event.keystroke;
@@ -137,8 +196,13 @@ impl Desktop {
         cx.notify();
     }
 
-    pub fn animate_scroll(&mut self, window: &gpui::Window) {
-        if self.nav.scroll.advance() {
+    pub fn animate(&mut self, window: &gpui::Window) {
+        let now = Instant::now();
+        let mut moving = self.nav.scroll.advance();
+        moving |= self.collapse.advance(now, 0.21);
+        moving |= self.nav.page_entry.advance(now, 0.18);
+        moving |= self.nav.tab_entry.advance(now, 0.16);
+        if moving {
             window.request_animation_frame();
         }
     }
@@ -207,8 +271,8 @@ impl Theme {
             .bg(self.accent)
     }
 }
-fn avatar(lib: &Library, t: Theme, size: f32, hide: bool) -> gpui::AnyElement {
-    if let Some(img) = lib.avatar.as_ref().filter(|_| !hide) {
+fn avatar(lib: &Library, t: Theme, size: f32) -> gpui::AnyElement {
+    if let Some(img) = lib.avatar.as_ref() {
         return gpui::img(img.clone())
             .size(px(size))
             .rounded_full()
@@ -237,7 +301,13 @@ impl Desktop {
         cx: &mut Context<Login>,
     ) -> Div {
         let s = lang.strings();
-        let mini = t.narrow || self.nav.collapsed;
+        let expanded = if t.narrow {
+            0.
+        } else {
+            1. - self.collapse.value
+        };
+        let label_opacity = ((expanded - 0.35) / 0.65).max(0.);
+        let entry = self.nav.page_entry.value;
         let nav = |page: Page, label: &'static str, glyph: &'static str, color: u32| {
             let selected = self.nav.page == page;
             div()
@@ -253,11 +323,19 @@ impl Desktop {
                 .child(
                     div()
                         .w(px(44.))
+                        .flex_shrink_0()
                         .flex()
                         .justify_center()
                         .child(icon(glyph, 18.).text_color(rgb(color))),
                 )
-                .when(!mini, |d| d.child(t.label(label)))
+                .when(label_opacity > 0., |d| {
+                    d.child(
+                        div()
+                            .truncate()
+                            .opacity(label_opacity)
+                            .child(t.label(label)),
+                    )
+                })
                 .on_click(cx.listener(move |a, _, _, cx| {
                     a.desktop.navigate(page);
                     cx.notify();
@@ -267,49 +345,11 @@ impl Desktop {
             .flex()
             .flex_col()
             .flex_shrink_0()
-            .w(px(if mini { 64. } else { 248. }))
+            .w(px(64. + 184. * expanded))
             .px(px(10.))
+            .pt(px(8.))
             .pb(px(14.))
             .gap(px(4.))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .h(px(46.))
-                    .mb(px(12.))
-                    .when(!t.narrow, |d| {
-                        d.child(
-                            div()
-                                .id("collapse")
-                                .cursor_pointer()
-                                .flex()
-                                .justify_center()
-                                .items_center()
-                                .w(px(44.))
-                                .h(px(36.))
-                                .rounded(px(5.))
-                                .hover(move |d| d.bg(t.hover))
-                                .child(icon("\u{e700}", 16.))
-                                .on_click(cx.listener(|a, _, _, cx| {
-                                    a.desktop.nav.collapsed = !a.desktop.nav.collapsed;
-                                    cx.notify();
-                                })),
-                        )
-                    })
-                    .when(!mini, |d| {
-                        d.child(
-                            div()
-                                .text_size(px(19.))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child("MusicX+"),
-                        )
-                    })
-                    .when(t.narrow, |d| {
-                        d.w_full()
-                            .justify_center()
-                            .child(icon("\u{e8d6}", 22.).text_color(t.accent))
-                    }),
-            )
             .child(
                 div()
                     .id("account")
@@ -327,31 +367,27 @@ impl Desktop {
                     .child(
                         div()
                             .flex_shrink_0()
-                            .mx(px(if mini { 6. } else { 10. }))
-                            .child(avatar(
-                                lib,
-                                t,
-                                if mini { 32. } else { 40. },
-                                self.prefs.hide_profile,
-                            )),
+                            .mx(px(6. + 4. * expanded))
+                            .child(avatar(lib, t, 32. + 8. * expanded)),
                     )
-                    .when(!mini, |d| {
+                    .when(label_opacity > 0., |d| {
                         d.child(
                             div()
                                 .flex_1()
                                 .min_w_0()
                                 .pr(px(6.))
-                                .child(div().truncate().font_weight(FontWeight::SEMIBOLD).child(
-                                    if self.prefs.hide_profile {
-                                        t.label(s.profile)
-                                    } else {
-                                        lib.name.clone().into_any_element()
-                                    },
-                                ))
+                                .opacity(label_opacity)
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child(lib.name.clone()),
+                                )
                                 .child(
                                     div()
                                         .text_color(t.muted)
                                         .text_size(px(12.))
+                                        .truncate()
                                         .child(t.label(s.account)),
                                 ),
                         )
@@ -425,11 +461,12 @@ impl Desktop {
             .min_w_0()
             .flex()
             .flex_col()
+            .relative()
+            .top(px(12. * entry))
+            .opacity(1. - entry)
             .pt(px(14.))
             .px(px(if t.small { 12. } else { 32. }))
             .pb(px(if music { 8. } else { 16. }))
-            .rounded_tl(px(10.))
-            .bg(rgba(if t.dark { 0xffffff06 } else { 0xffffff55 }))
             .child(header)
             .when(self.session_save_error, |d| {
                 d.child(
@@ -475,7 +512,44 @@ impl Desktop {
                 cx.listener(|a, _, _, _| a.desktop.nav.end_drag()),
             )
             .child(side)
-            .child(content)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .rounded_tl(px(10.))
+                    .bg(rgba(if t.dark { 0xffffff06 } else { 0xffffff55 }))
+                    .child(content),
+            )
+    }
+
+    pub fn title_menu(&self, t: Theme, cx: &mut Context<Login>) -> Div {
+        let slot = div().w(px(64.)).flex().items_center().justify_center();
+        if t.narrow {
+            return slot
+                .h_full()
+                .window_control_area(gpui::WindowControlArea::Drag)
+                .child(icon("\u{e8d6}", 20.).text_color(t.accent));
+        }
+        slot.child(
+            div()
+                .id("collapse")
+                .cursor_pointer()
+                .flex()
+                .justify_center()
+                .items_center()
+                .w(px(44.))
+                .h(px(36.))
+                .rounded(px(5.))
+                .hover(move |d| d.bg(t.hover))
+                .child(icon("\u{e700}", 16.))
+                .on_click(cx.listener(|a, _, _, cx| {
+                    a.desktop.toggle_sidebar();
+                    cx.notify();
+                })),
+        )
     }
 
     pub fn title_search(
@@ -658,7 +732,7 @@ impl Desktop {
                             .items_center()
                             .gap(px(18.))
                             .py(px(12.))
-                            .child(avatar(lib, t, 76., false))
+                            .child(avatar(lib, t, 76.))
                             .child(
                                 div()
                                     .flex_1()
@@ -692,13 +766,7 @@ impl Desktop {
                                 .id("logout")
                                 .on_click(cx.listener(|a, _, _, cx| a.logout(cx))),
                         ),
-                    )
-                    .child(section(s.privacy))
-                    .child(row("\u{e77b}", s.hide, Some(s.sidebar)).child(toggle(
-                        "hide",
-                        self.prefs.hide_profile,
-                        |p| p.hide_profile = !p.hide_profile,
-                    ))),
+                    ),
             );
         }
         let language_name = |lang| {
@@ -927,6 +995,7 @@ impl Desktop {
     ) -> Div {
         let n = &self.nav;
         let tab = n.tab;
+        let entry = n.tab_entry.value;
         let tabs = div()
             .flex()
             .items_center()
@@ -955,7 +1024,7 @@ impl Desktop {
                                 div()
                                     .absolute()
                                     .bottom_0()
-                                    .w(px(20.))
+                                    .w(px(20. - 12. * entry.abs()))
                                     .h(px(3.))
                                     .rounded_full()
                                     .bg(t.accent),
@@ -963,21 +1032,20 @@ impl Desktop {
                         })
                         .child(t.label(label))
                         .on_click(cx.listener(move |a, _, _, cx| {
-                            let nav = &mut a.desktop.nav;
-                            nav.scroll = Default::default();
-                            nav.tab = kind;
-                            nav.group = None;
-                            nav.search.active = false;
+                            a.desktop.select_tab(kind);
                             cx.notify();
                         }))
                 }),
             );
-        let body = div()
+        let body = div().flex_1().min_h_0().flex().flex_col().child(tabs);
+        let pane = div()
             .flex_1()
             .min_h_0()
             .flex()
             .flex_col()
-            .child(tabs)
+            .relative()
+            .left(px(14. * entry))
+            .opacity(1. - entry.abs())
             .when_some(n.group.as_ref(), |d, (_, title)| {
                 d.child(
                     div()
@@ -1012,15 +1080,17 @@ impl Desktop {
         };
         let Ok(tracks) = &lib.tracks else {
             return body.child(
-                center(message)
-                    .when_some(detail, |d, v| d.child(v))
-                    .when_some(lib.total, |d, n| d.child(format!("{}   {n}", s.tracks))),
+                pane.child(
+                    center(message)
+                        .when_some(detail, |d, v| d.child(v))
+                        .when_some(lib.total, |d, n| d.child(format!("{}   {n}", s.tracks))),
+                ),
             );
         };
         let rows = self.rows(tracks);
         let count = rows.len();
-        if rows.is_empty() {
-            body.child(center(if tracks.is_empty() {
+        body.child(if rows.is_empty() {
+            pane.child(center(if tracks.is_empty() {
                 s.empty
             } else if !n.search.text.is_empty() {
                 s.no_results
@@ -1068,7 +1138,7 @@ impl Desktop {
                             .px(px(if t.small { 8. } else { 16. }))
                             .gap(px(if t.small { 8. } else { 14. }))
                             .rounded(px(5.))
-                            .when(i % 2 == 0, |d| d.bg(t.card))
+                            .when(i % 2 == 0, |d| d.bg(t.card.opacity(0.4)))
                             .hover(move |d| d.bg(t.hover));
                         let title = if grouped {
                             group(track, tab).unwrap().1
@@ -1168,7 +1238,7 @@ impl Desktop {
             .flex_1()
             .min_w_0()
             .h_full();
-            body.child(div().flex().flex_1().min_h_0().child(list).child(
+            pane.child(div().flex().flex_1().min_h_0().child(list).child(
                 n.scroll.bar(t.muted).on_mouse_down(
                     gpui::MouseButton::Left,
                     cx.listener(|a, event: &gpui::MouseDownEvent, _, cx| {
@@ -1177,13 +1247,48 @@ impl Desktop {
                     }),
                 ),
             ))
-        }
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sidebar_reverses_from_visible_width_across_page_changes() {
+        use std::time::Duration;
+        let mut d = Desktop::default();
+        d.toggle_sidebar();
+        let start = d.collapse.start.unwrap().0;
+        assert!(d.collapse.advance(start + Duration::from_millis(65), 0.21));
+        let visible = d.collapse.value;
+        assert!(visible > 0. && visible < 1.);
+        d.navigate(Page::Profile);
+        d.toggle_sidebar();
+        assert_eq!(d.collapse.value, visible);
+        assert!(
+            !d.collapse
+                .advance(Instant::now() + Duration::from_secs(1), 0.21)
+        );
+        assert_eq!(d.collapse.value, 0.);
+    }
+
+    #[test]
+    fn disabled_animations_apply_navigation_immediately() {
+        let mut d = Desktop::default();
+        d.prefs.disable_animations = true;
+        d.navigate(Page::Settings);
+        assert!(d.nav.page == Page::Settings && d.nav.page_entry.value == 0.);
+        d.navigate(Page::Music);
+        d.select_tab(Tab::Albums);
+        assert!(d.nav.tab == Tab::Albums && d.nav.tab_entry.value == 0.);
+        d.toggle_sidebar();
+        assert_eq!(d.collapse.value, 1.);
+        d.toggle_sidebar();
+        assert_eq!(d.collapse.value, 0.);
+    }
+
     #[test]
     fn tabs_search_the_same_tracks() {
         let tracks: Vec<Track> = serde_json::from_str(

@@ -97,14 +97,29 @@ fn system_colors(cx: &mut Context<Login>) -> Option<UISettings> {
 
 const DESKTOP_TITLE_HEIGHT: f32 = 44.;
 
-fn titlebar(window: &Window, dark: bool, search: Option<gpui::AnyElement>) -> gpui::Div {
+fn titlebar(
+    window: &Window,
+    dark: bool,
+    menu: Option<gpui::Div>,
+    search: Option<gpui::AnyElement>,
+) -> gpui::Div {
     use WindowControlArea::{Close, Drag, Max, Min};
     let max = window.is_maximized();
     let width = window.viewport_size().width;
-    let field = px(360.).min(width - px(184.));
+    let leading = if menu.is_some() { px(64.) } else { px(0.) };
+    let field = px(360.).min(width - leading - px(146.));
     // Keep the search outside the draggable hitboxes and clear of all three caption buttons.
     let left = ((width - field) * 0.5).min(width - field - px(146.));
     let drag = || div().h_full().window_control_area(Drag);
+    let brand = menu.is_some() && width >= px(660.);
+    let start = drag().flex().items_center().when(brand, |d| {
+        d.child(
+            div()
+                .text_size(px(18.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .child("MusicX+"),
+        )
+    });
     let control = |area, glyph: &'static str| {
         div()
             .w(px(46.))
@@ -132,11 +147,16 @@ fn titlebar(window: &Window, dark: bool, search: Option<gpui::AnyElement>) -> gp
         .h(px(DESKTOP_TITLE_HEIGHT))
         .flex()
         .items_center()
-        .when_some(search, |bar, search| {
-            bar.child(drag().w(left))
-                .child(div().w(field).child(search))
+        .when_some(menu, |bar, menu| bar.child(menu))
+        .child(if search.is_some() {
+            start.w(left - leading)
+        } else {
+            start.flex_1()
         })
-        .child(drag().flex_1())
+        .when_some(search, |bar, search| {
+            bar.child(div().w(field).child(search))
+                .child(drag().flex_1())
+        })
         .child(control(Min, "\u{e921}"))
         .child(control(Max, if max { "\u{e923}" } else { "\u{e922}" }))
         .child(control(Close, "\u{e8bb}"))
@@ -582,6 +602,7 @@ impl Login {
                 .child(titlebar(
                     window,
                     dark,
+                    Some(self.desktop.title_menu(theme, cx)),
                     self.desktop.title_search(theme, text, cx),
                 ));
         }
@@ -759,7 +780,7 @@ impl Login {
             .text_size(px(14.))
             .line_height(px(20.))
             .text_color(rgb(if dark { 0xffffff } else { 0x191919 }))
-            .child(titlebar(window, dark, None).h(px(32.)))
+            .child(titlebar(window, dark, None, None).h(px(32.)))
             .child(card)
             .child(
                 div()
@@ -805,7 +826,7 @@ impl Render for Login {
             WindowAppearance::Dark | WindowAppearance::VibrantDark
         );
         if matches!(self.state, State::SignedIn(_)) {
-            self.desktop.animate_scroll(window);
+            self.desktop.animate(window);
         }
         let frame = self.scramble.as_ref().and_then(scramble::Scramble::frame);
         if frame.is_some() || matches!(self.state, State::Preparing(_) | State::LoadingQr(_)) {
