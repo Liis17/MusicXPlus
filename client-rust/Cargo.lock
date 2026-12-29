@@ -2890,6 +2890,7 @@ dependencies = [
  "fastrand",
  "gpui",
  "gpui_platform",
+ "image",
  "oauth2",
  "raw-window-handle",
  "reqwest",

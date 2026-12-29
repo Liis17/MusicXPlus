@@ -190,7 +190,8 @@ struct Tokens {
 pub struct Session {
     pub name: String,
     pub renew_after: Duration,
-    _access_token: String,
+    pub avatar_url: Option<String>,
+    pub access_token: String,
 }
 
 fn post(client: &Client, url: String, form: &[(&str, &str)]) -> Result<serde_json::Value, Error> {
@@ -318,7 +319,8 @@ fn exchange(
             name.trim().to_owned()
         },
         renew_after: Duration::from_secs(tokens.expires_in.saturating_sub(60).clamp(30, 86400)),
-        _access_token: tokens.access_token,
+        avatar_url: user["avatar"].as_str().map(str::to_owned),
+        access_token: tokens.access_token,
     })
 }
 

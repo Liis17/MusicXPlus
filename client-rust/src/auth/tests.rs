@@ -127,7 +127,7 @@ fn mock_vk(bad_state: bool) -> (String, thread::JoinHandle<()>) {
                 serde_json::json!({"state":state,"user_id":17,"access_token":"test","refresh_token":next,"expires_in":3600})
             } else {
                 assert_eq!(params["access_token"], "test");
-                serde_json::json!({"user":{"user_id":"17","first_name":"Test","last_name":"User"}})
+                serde_json::json!({"user":{"user_id":"17","first_name":"Test","last_name":"User","avatar":"https://example.vk.ru/photo.jpg"}})
             };
             write!(
                 socket,
@@ -167,7 +167,12 @@ fn exchange_profile_and_refresh_with_rotation() {
             assert!(matches!(result, Err(Error::Invalid)));
             assert!(stored.is_none());
         } else {
-            assert_eq!(result.unwrap().name, "Test User");
+            let session = result.unwrap();
+            assert_eq!(session.name, "Test User");
+            assert_eq!(
+                session.avatar_url.as_deref(),
+                Some("https://example.vk.ru/photo.jpg")
+            );
             let saved = serde_json::from_slice(&stored.unwrap()).unwrap();
             let renewed = exchange(&client, &api, 42, Grant::Refresh(saved), |saved| {
                 assert_eq!(saved.refresh_token, "two");

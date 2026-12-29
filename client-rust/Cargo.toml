@@ -8,6 +8,7 @@ fastrand = "2.5"
 async-channel = "2.5"
 gpui = "0.3"
 gpui_platform = "0.3"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 oauth2 = { version = "5", default-features = false }
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "native-tls", "json"] }
 serde = { version = "1", features = ["derive"] }

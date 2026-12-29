@@ -3,6 +3,7 @@
 mod auth;
 mod credentials;
 mod i18n;
+mod library;
 mod scramble;
 mod tray;
 
@@ -34,9 +35,15 @@ struct Login {
 enum State {
     Ready,
     Waiting,
-    Checking,
-    SignedIn(auth::Session),
-    Failed { error: auth::Error, restoring: bool },
+    Preparing {
+        started: Instant,
+        profile_loaded: bool,
+    },
+    SignedIn(auth::Session, library::Library),
+    Failed {
+        error: auth::Error,
+        restoring: bool,
+    },
 }
 
 fn system_colors(cx: &mut Context<Login>) -> Option<UISettings> {
@@ -132,22 +139,42 @@ impl Login {
     fn check(&mut self, code: Option<auth::Code>, cx: &mut Context<Self>) {
         let app = self.app_id;
         let restoring = code.is_none();
-        self.state = State::Checking;
+        self.state = State::Preparing {
+            started: Instant::now(),
+            profile_loaded: false,
+        };
         self.task = Some(cx.spawn(async move |view, cx| {
             let result = smol::unblock(move || auth::sign_in(app, code)).await;
-            let _ = view.update(cx, |this, cx| {
-                this.state = match result {
-                    Ok(Some(session)) => {
-                        let delay = session.renew_after;
+            let result = match result {
+                Ok(Some(session)) => {
+                    let _ = view.update(cx, |this, cx| {
+                        if let State::Preparing { profile_loaded, .. } = &mut this.state {
+                            *profile_loaded = true;
+                            cx.notify();
+                        }
+                    });
+                    let deadline = Instant::now() + session.renew_after;
+                    let (session, library) = smol::unblock(move || {
+                        let library = library::prepare(&session);
+                        (session, library)
+                    })
+                    .await;
+                    let _ = view.update(cx, |this, cx| {
+                        let delay = deadline.saturating_duration_since(Instant::now());
                         this.task = Some(cx.spawn(async move |view, cx| {
                             smol::Timer::after(delay).await;
                             let _ = view.update(cx, |this, cx| this.check(None, cx));
                         }));
-                        State::SignedIn(session)
-                    }
-                    Ok(None) => State::Ready,
-                    Err(error) => State::Failed { error, restoring },
-                };
+                        this.state = State::SignedIn(session, library);
+                        cx.notify();
+                    });
+                    return;
+                }
+                Ok(None) => State::Ready,
+                Err(error) => State::Failed { error, restoring },
+            };
+            let _ = view.update(cx, |this, cx| {
+                this.state = result;
                 cx.notify();
             });
         }));
@@ -230,8 +257,20 @@ impl Login {
         let message = match &self.state {
             State::Ready => text.intro,
             State::Waiting => text.waiting,
-            State::Checking => text.loading,
-            State::SignedIn(_) => text.signed_in,
+            State::Preparing { profile_loaded, .. } => {
+                if *profile_loaded {
+                    text.media
+                } else {
+                    text.profile
+                }
+            }
+            State::SignedIn(_, library) => match &library.tracks {
+                Ok(tracks) if tracks.is_empty() => text.empty,
+                Ok(_) => text.tracks,
+                Err(library::TrackError::Unsupported) => text.unsupported,
+                Err(library::TrackError::Restricted) => text.restricted,
+                Err(library::TrackError::Unavailable) => text.unavailable,
+            },
             State::Failed { error, .. } => match error {
                 Error::Port => text.port,
                 Error::Timeout => text.timeout,
@@ -252,12 +291,31 @@ impl Login {
             .border_1()
             .border_color(rgba(0x00000015))
             .bg(surface)
-            .child(
-                svg()
+            .child(match &self.state {
+                State::SignedIn(_, library) => match &library.avatar {
+                    Some(photo) => gpui::img(photo.clone())
+                        .size(px(80.))
+                        .rounded_full()
+                        .into_any_element(),
+                    None => div()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .size(px(80.))
+                        .rounded_full()
+                        .bg(surface)
+                        .font_family("Segoe Fluent Icons")
+                        .text_size(px(32.))
+                        .text_color(accent)
+                        .child("\u{e77b}")
+                        .into_any_element(),
+                },
+                _ => svg()
                     .data(include_bytes!("vk.svg"))
                     .size(px(64.))
-                    .text_color(rgb(0x0077ff)),
-            )
+                    .text_color(rgb(0x0077ff))
+                    .into_any_element(),
+            })
             .child(
                 div()
                     .mt(px(20.))
@@ -266,7 +324,12 @@ impl Login {
                     .line_height(px(30.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(match &self.state {
-                        State::SignedIn(session) => session.name.clone().into_any_element(),
+                        State::Preparing { .. } => animated(text.preparing),
+                        State::SignedIn(session, _) => div()
+                            .max_w(px(300.))
+                            .truncate()
+                            .child(session.name.clone())
+                            .into_any_element(),
                         _ => animated(text.title),
                     }),
             )
@@ -278,19 +341,80 @@ impl Login {
                     .child(animated(message)),
             );
         let card = match &self.state {
-            State::Checking => card,
+            State::Preparing { started, .. } => {
+                let phase = (started.elapsed().as_secs_f32() / 1.4).fract();
+                let left = 388. * phase * phase * (3. - 2. * phase) - 88.;
+                card.child(
+                    div()
+                        .relative()
+                        .mt(px(24.))
+                        .w(px(300.))
+                        .h(px(4.))
+                        .rounded_full()
+                        .overflow_hidden()
+                        .bg(secondary.opacity(0.18))
+                        .child(
+                            div()
+                                .absolute()
+                                .left(px(left))
+                                .w(px(88.))
+                                .h_full()
+                                .rounded_full()
+                                .bg(accent),
+                        ),
+                )
+            }
             State::Waiting => card.child(
                 button(text.cancel, false)
                     .id("cancel")
                     .mt(px(24.))
                     .on_click(cx.listener(|this, _, _, cx| this.reset(cx))),
             ),
-            State::SignedIn(_) => card.child(
-                button(text.logout, false)
-                    .id("logout")
-                    .mt(px(24.))
-                    .on_click(cx.listener(|this, _, _, cx| this.reset(cx))),
-            ),
+            State::SignedIn(_, library) => card
+                .when_some(
+                    library
+                        .tracks
+                        .as_ref()
+                        .ok()
+                        .filter(|tracks| !tracks.is_empty()),
+                    |card, tracks| {
+                        let tracks = tracks.clone();
+                        card.child(
+                            gpui::uniform_list("tracks", tracks.len(), move |range, _, _| {
+                                range
+                                    .map(|index| {
+                                        let track = &tracks[index];
+                                        div()
+                                            .h(px(48.))
+                                            .px(px(10.))
+                                            .flex()
+                                            .flex_col()
+                                            .justify_center()
+                                            .child(div().truncate().child(track.title.clone()))
+                                            .child(
+                                                div()
+                                                    .truncate()
+                                                    .text_color(secondary)
+                                                    .text_size(px(12.))
+                                                    .child(track.artist.clone()),
+                                            )
+                                    })
+                                    .collect()
+                            })
+                            .w_full()
+                            .mt(px(12.))
+                            .h(px(144.))
+                            .rounded(px(6.))
+                            .bg(surface),
+                        )
+                    },
+                )
+                .child(
+                    button(text.logout, false)
+                        .id("logout")
+                        .mt(px(24.))
+                        .on_click(cx.listener(|this, _, _, cx| this.reset(cx))),
+                ),
             _ => card
                 .when(
                     matches!(
@@ -392,6 +516,9 @@ impl Render for Login {
             WindowAppearance::Dark | WindowAppearance::VibrantDark
         );
         let frame = self.scramble.as_ref().and_then(scramble::Scramble::frame);
+        if matches!(self.state, State::Preparing { .. }) {
+            window.request_animation_frame();
+        }
         if frame.is_some() {
             window.request_animation_frame();
         } else {
