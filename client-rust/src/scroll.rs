@@ -1,10 +1,14 @@
-use gpui::{Pixels, ScrollDelta, UniformListScrollHandle, point, px};
+use gpui::{
+    Bounds, Pixels, Rgba, ScrollDelta, ScrollHandle, UniformListScrollHandle, canvas, div, fill,
+    point, prelude::*, px, size,
+};
 use std::time::Instant;
 
 #[derive(Default)]
 pub struct Scroll {
     pub handle: UniformListScrollHandle,
     motion: Option<Motion>,
+    grab: Option<Pixels>,
 }
 
 struct Motion {
@@ -19,7 +23,95 @@ impl Motion {
     }
 }
 
+struct Thumb {
+    top: Pixels,
+    height: Pixels,
+    travel: Pixels,
+    limit: Pixels,
+}
+
+impl Thumb {
+    fn new(height: Pixels, limit: Pixels, offset: Pixels) -> Option<Self> {
+        if limit <= px(0.) || height <= px(1.) {
+            return None;
+        }
+        let min = px(32.).min(height * 0.5);
+        let thumb = (height * (height / (height + limit))).max(min);
+        let travel = height - thumb;
+        let top = travel * (-offset / limit).clamp(0., 1.);
+        Some(Self {
+            top,
+            height: thumb,
+            travel,
+            limit,
+        })
+    }
+
+    fn for_list(handle: &ScrollHandle) -> Option<Self> {
+        Self::new(
+            handle.bounds().size.height,
+            handle.max_offset().y,
+            handle.offset().y,
+        )
+    }
+
+    fn offset(&self, y: Pixels, grab: Pixels) -> Pixels {
+        -self.limit * ((y - grab) / self.travel).clamp(0., 1.)
+    }
+}
+
 impl Scroll {
+    pub fn bar(&self, color: Rgba) -> gpui::Div {
+        let handle = self.handle.0.borrow().base_handle.clone();
+        div().w(px(14.)).h_full().flex_shrink_0().child(
+            canvas(
+                |_, _, _| (),
+                move |bounds, _, window, _| {
+                    if let Some(thumb) = Thumb::for_list(&handle) {
+                        let rect = Bounds::new(
+                            bounds.origin + point(px(4.), thumb.top),
+                            size(px(6.), thumb.height),
+                        );
+                        window.paint_quad(fill(rect, color.opacity(0.65)).corner_radii(px(3.)));
+                    }
+                },
+            )
+            .size_full(),
+        )
+    }
+
+    pub fn begin_drag(&mut self, y: Pixels) {
+        let handle = self.handle.0.borrow().base_handle.clone();
+        let Some(thumb) = Thumb::for_list(&handle) else {
+            return;
+        };
+        let relative = y - handle.bounds().top() - thumb.top;
+        self.motion = None;
+        if (px(0.)..=thumb.height).contains(&relative) {
+            self.grab = Some(relative);
+        } else {
+            self.grab = Some(thumb.height * 0.5);
+            self.drag(y);
+        }
+    }
+
+    pub fn drag(&self, y: Pixels) -> bool {
+        let Some(grab) = self.grab else {
+            return false;
+        };
+        let state = self.handle.0.borrow();
+        let handle = &state.base_handle;
+        let Some(thumb) = Thumb::for_list(handle) else {
+            return false;
+        };
+        handle.set_offset(point(px(0.), thumb.offset(y - handle.bounds().top(), grab)));
+        true
+    }
+
+    pub fn end_drag(&mut self) {
+        self.grab = None;
+    }
+
     pub fn wheel(&mut self, delta: ScrollDelta) -> bool {
         // Precision touchpads already send animated pixel deltas.
         if delta.precise() {
@@ -73,6 +165,19 @@ impl Scroll {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dragging_tracks_the_grab_point_and_clamps_at_both_ends() {
+        assert!(Thumb::new(px(500.), px(0.), px(0.)).is_none());
+        for limit in [px(80.), px(100000.)] {
+            let thumb = Thumb::new(px(500.), limit, -limit * 0.5).unwrap();
+            let grab = px(10.);
+            assert!(thumb.height >= px(32.));
+            assert_eq!(thumb.offset(thumb.top + grab, grab), -limit * 0.5);
+            assert_eq!(thumb.offset(px(-50.), grab), px(0.));
+            assert_eq!(thumb.offset(px(550.), grab), -limit);
+        }
+    }
 
     #[test]
     fn wheel_accumulates_and_reverses_from_visible_offset() {

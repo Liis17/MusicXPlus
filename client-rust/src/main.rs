@@ -11,6 +11,7 @@ mod otp;
 mod qr;
 mod scramble;
 mod scroll;
+mod search;
 mod tray;
 
 use i18n::Language;

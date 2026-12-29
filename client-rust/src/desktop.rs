@@ -6,17 +6,12 @@ use crate::{
 };
 use gpui::{Context, Div, FontWeight, Pixels, Rgba, div, prelude::*, px, rgb, rgba};
 use serde::{Deserialize, Serialize};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    fs,
-    path::PathBuf,
-};
+use std::{collections::BTreeMap, fs, path::PathBuf};
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
 enum Page {
     #[default]
     Music,
-    Favorites,
     Profile,
     Settings,
 }
@@ -40,19 +35,22 @@ struct Navigation {
     page: Page,
     tab: Tab,
     group: Option<(String, String)>,
-    search: String,
-    typing: bool,
+    search: crate::search::Search,
     collapsed: bool,
     language_menu: bool,
     scroll: crate::scroll::Scroll,
 }
-type TrackKey = (i64, i64);
+impl Navigation {
+    fn end_drag(&mut self) {
+        self.search.selecting = false;
+        self.scroll.end_drag();
+    }
+}
 #[derive(Default)]
 pub struct Desktop {
     pub covers: crate::covers::Covers,
     nav: Navigation,
     prefs: Preferences,
-    favorites: BTreeSet<TrackKey>,
     account: u64,
     save_error: bool,
 }
@@ -97,24 +95,13 @@ impl Desktop {
     }
     pub fn reset(&mut self) {
         self.nav = Navigation::default();
-        self.favorites.clear();
         self.account = 0;
     }
     pub fn open(&mut self, user: u64) {
         if self.account != user {
             self.reset();
             self.account = user;
-            self.favorites = read(&self.star_file());
         }
-    }
-    fn star_file(&self) -> String {
-        format!("favorites-{}.json", self.account)
-    }
-    fn star(&mut self, key: TrackKey) {
-        if !self.favorites.remove(&key) {
-            self.favorites.insert(key);
-        }
-        self.save_error = write(&self.star_file(), &self.favorites).is_err();
     }
     fn navigate(&mut self, page: Page) {
         self.nav = Navigation {
@@ -126,44 +113,24 @@ impl Desktop {
     pub fn key(&mut self, event: &gpui::KeyDownEvent, cx: &mut Context<Login>) {
         let n = &mut self.nav;
         let k = &event.keystroke;
-        let old_len = n.search.len();
+        let old = n.search.text.clone();
         let grouped = n.group.is_some();
         if k.key == "escape" {
             if n.language_menu {
                 n.language_menu = false;
-            } else if n.typing || !n.search.is_empty() {
-                n.search.clear();
-                n.typing = false;
+            } else if n.search.active || !n.search.text.is_empty() {
+                n.search = Default::default();
             } else {
                 n.group = None;
             }
-        } else if k.modifiers.control
-            && k.key == "f"
-            && matches!(n.page, Page::Music | Page::Favorites)
-        {
-            n.typing = true;
-        } else if !n.typing {
+        } else if k.modifiers.control && k.key == "f" && n.page == Page::Music {
+            n.search.select_all();
+        } else if n.search.active {
+            n.search.key(event, cx);
+        } else {
             return;
-        } else if k.key == "backspace" {
-            n.search.pop();
-        } else if k.key == "enter" {
-            n.typing = false;
-        } else if k.modifiers.control && k.key == "v" {
-            if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                n.search.extend(
-                    text.chars()
-                        .filter(|c| !c.is_control())
-                        .take(128usize.saturating_sub(n.search.chars().count())),
-                );
-            }
-        } else if !k.modifiers.control && !k.modifiers.alt && n.search.chars().count() < 128 {
-            if k.key == "space" {
-                n.search.push(' ');
-            } else if let Some(s) = &k.key_char {
-                n.search.extend(s.chars().filter(|c| !c.is_control()));
-            }
         }
-        if n.search.len() != old_len || grouped != n.group.is_some() {
+        if n.search.text != old || grouped != n.group.is_some() {
             n.scroll = Default::default();
         }
         cx.notify();
@@ -399,12 +366,6 @@ impl Desktop {
                 "\u{e8d6}",
                 if t.dark { 0x68ccff } else { 0x0078d4 },
             ))
-            .child(nav(
-                Page::Favorites,
-                s.favorites,
-                "\u{eb52}",
-                if t.dark { 0xff83a4 } else { 0xd13465 },
-            ))
             .child(div().flex_1())
             .child(nav(
                 Page::Settings,
@@ -414,29 +375,44 @@ impl Desktop {
             ));
         let title = match self.nav.page {
             Page::Music => s.music,
-            Page::Favorites => s.favorites,
             Page::Profile => s.profile,
             Page::Settings => s.app,
         };
-        let music = matches!(self.nav.page, Page::Music | Page::Favorites);
-        let header = div()
-            .flex()
-            .items_center()
-            .gap(px(12.))
-            .mb(px(18.))
-            .child(
-                div()
-                    .flex_1()
-                    .text_size(px(if t.small { 22. } else { 28. }))
-                    .line_height(px(38.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(t.label(title)),
-            )
-            .when(music, |d| {
-                d.child(t.button(s.refresh).id("refresh").gap(px(8.)).on_click(
-                    cx.listener(|a, _, _, cx| a.prepare(crate::library::Refresh::Full, cx)),
-                ))
-            });
+        let music = self.nav.page == Page::Music;
+        let header =
+            div()
+                .flex()
+                .items_center()
+                .gap(px(12.))
+                .mb(px(18.))
+                .child(
+                    div()
+                        .flex_1()
+                        .text_size(px(if t.small { 22. } else { 28. }))
+                        .line_height(px(38.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(t.label(title)),
+                )
+                .when(music && lib.page_error.is_some(), |d| {
+                    d.when(!t.narrow, |d| {
+                        d.child(div().text_color(t.muted).child(t.label(s.page_error)))
+                    })
+                    .child(t.button(s.retry).id("retry-page").on_click(cx.listener(
+                        |a, _, _, cx| {
+                            if matches!(&a.state, crate::State::SignedIn(lib) if lib.next.is_some())
+                            {
+                                a.load_pages(cx);
+                            } else {
+                                a.prepare(crate::library::Refresh::Full, cx);
+                            }
+                        },
+                    )))
+                })
+                .when(music && lib.page_error.is_none(), |d| {
+                    d.child(t.button(s.refresh).id("refresh").gap(px(8.)).on_click(
+                        cx.listener(|a, _, _, cx| a.prepare(crate::library::Refresh::Full, cx)),
+                    ))
+                });
         let content = div()
             .flex_1()
             .min_w_0()
@@ -444,7 +420,7 @@ impl Desktop {
             .flex_col()
             .pt(px(14.))
             .px(px(if t.small { 12. } else { 32. }))
-            .pb(px(16.))
+            .pb(px(if music { 8. } else { 16. }))
             .rounded_tl(px(10.))
             .bg(rgba(if t.dark { 0xffffff06 } else { 0xffffff55 }))
             .child(header)
@@ -465,6 +441,25 @@ impl Desktop {
             .text_size(px(14.))
             .line_height(px(20.))
             .text_color(t.ink)
+            .on_mouse_move(cx.listener(|a, event: &gpui::MouseMoveEvent, _, cx| {
+                let nav = &mut a.desktop.nav;
+                if event.pressed_button != Some(gpui::MouseButton::Left) {
+                    nav.end_drag();
+                } else if nav.search.selecting {
+                    nav.search.pointer(event.position.x, true);
+                    cx.notify();
+                } else if nav.scroll.drag(event.position.y) {
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up(
+                gpui::MouseButton::Left,
+                cx.listener(|a, _, _, _| a.desktop.nav.end_drag()),
+            )
+            .on_mouse_up_out(
+                gpui::MouseButton::Left,
+                cx.listener(|a, _, _, _| a.desktop.nav.end_drag()),
+            )
             .child(side)
             .child(content)
     }
@@ -475,14 +470,14 @@ impl Desktop {
         s: &Strings,
         cx: &mut Context<Login>,
     ) -> Option<gpui::AnyElement> {
-        if !matches!(self.nav.page, Page::Music | Page::Favorites) {
+        if self.nav.page != Page::Music {
             return None;
         }
         Some(self.search(t, s, cx).into_any_element())
     }
 
     fn search(&self, t: Theme, s: &Strings, cx: &mut Context<Login>) -> gpui::Stateful<Div> {
-        let active = self.nav.typing;
+        let active = self.nav.search.active;
         div()
             .id("search")
             .flex()
@@ -498,7 +493,7 @@ impl Desktop {
             .cursor_text()
             .when(active, |d| {
                 d.on_mouse_down_out(cx.listener(|a, _, _, cx| {
-                    a.desktop.nav.typing = false;
+                    a.desktop.nav.search.active = false;
                     cx.notify();
                 }))
             })
@@ -507,33 +502,50 @@ impl Desktop {
                 div()
                     .flex_1()
                     .min_w_0()
-                    .truncate()
-                    .when(self.nav.search.is_empty(), |d| {
-                        d.text_color(t.muted).child(t.label(s.search))
+                    .relative()
+                    .h(px(20.))
+                    .overflow_hidden()
+                    .when(self.nav.search.text.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .truncate()
+                                .when(active, |hint| hint.pl(px(4.)))
+                                .text_color(t.muted)
+                                .child(t.label(s.search)),
+                        )
                     })
-                    .when(!self.nav.search.is_empty(), |d| {
-                        d.child(self.nav.search.clone())
-                    }),
+                    .child(self.nav.search.editor(t.accent)),
             )
-            .when(self.nav.search.is_empty() && !active, |d| {
+            .when(self.nav.search.text.is_empty() && !active, |d| {
                 d.child(div().text_size(px(12.)).text_color(t.muted).child("Ctrl+F"))
             })
-            .when(!self.nav.search.is_empty(), |d| {
+            .when(!self.nav.search.text.is_empty(), |d| {
                 d.child(
                     icon("\u{e711}", 12.)
                         .id("clear")
                         .cursor_pointer()
                         .on_click(cx.listener(|a, _, _, cx| {
                             a.desktop.nav.scroll = Default::default();
-                            a.desktop.nav.search.clear();
+                            a.desktop.nav.search = Default::default();
+                            a.desktop.nav.search.active = true;
                             cx.notify();
                         })),
                 )
             })
-            .on_click(cx.listener(|a, _, _, cx| {
-                a.desktop.nav.typing = true;
-                cx.notify();
-            }))
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(|a, event: &gpui::MouseDownEvent, _, cx| {
+                    let search = &mut a.desktop.nav.search;
+                    search.active = true;
+                    search.selecting = event.click_count < 2;
+                    if search.selecting {
+                        search.pointer(event.position.x, event.modifiers.shift);
+                    } else {
+                        search.select_all();
+                    }
+                    cx.notify();
+                }),
+            )
     }
 }
 
@@ -768,9 +780,6 @@ impl Desktop {
     }
 }
 
-fn key(track: &Track) -> Option<TrackKey> {
-    Some((track.owner_id?, track.id?))
-}
 fn group(track: &Track, tab: Tab) -> Option<(String, String)> {
     match tab {
         Tab::Tracks => None,
@@ -793,14 +802,10 @@ struct Row {
 impl Desktop {
     fn rows(&self, tracks: &[Track]) -> Vec<Row> {
         let n = &self.nav;
-        let query = n.search.trim().to_lowercase();
+        let query = n.search.text.trim().to_lowercase();
         let mut rows = Vec::new();
         let mut groups = BTreeMap::new();
         for (index, track) in tracks.iter().enumerate() {
-            if n.page == Page::Favorites && !key(track).is_some_and(|k| self.favorites.contains(&k))
-            {
-                continue;
-            }
             if !query.is_empty()
                 && ![
                     Some(&track.title),
@@ -948,7 +953,7 @@ impl Desktop {
                             nav.scroll = Default::default();
                             nav.tab = kind;
                             nav.group = None;
-                            nav.typing = false;
+                            nav.search.active = false;
                             cx.notify();
                         }))
                 }),
@@ -1000,21 +1005,18 @@ impl Desktop {
         };
         let rows = self.rows(tracks);
         let count = rows.len();
-        let body = if rows.is_empty() {
+        if rows.is_empty() {
             body.child(center(if tracks.is_empty() {
                 s.empty
-            } else if !n.search.is_empty() {
+            } else if !n.search.text.is_empty() {
                 s.no_results
             } else if tab == Tab::Albums {
                 s.no_albums
-            } else if n.page == Page::Favorites {
-                s.no_favorites
             } else {
                 s.no_results
             }))
         } else {
             let tracks = tracks.clone();
-            let stars = self.favorites.clone();
             let grouped = tab != Tab::Tracks && n.group.is_none();
             let compact = self.prefs.compact;
             let weak = cx.weak_entity();
@@ -1022,206 +1024,146 @@ impl Desktop {
             let covers = self.covers.clone();
             let client = lib.client.clone();
             let list_id = (n.page as usize) * 10 + (tab as usize) * 2 + usize::from(grouped);
-            body.child(
-                gpui::uniform_list(("tracks", list_id), count, move |range, _, cx| {
-                    range
-                        .map(|i| {
-                            let row = &rows[i];
-                            let track = &tracks[row.index];
-                            let album = track
-                                .album
-                                .as_ref()
-                                .and_then(|a| a.title.as_deref())
-                                .unwrap_or_default();
-                            let scroll_view = weak.clone();
-                            let mut line = div()
-                                .id(("row", i))
-                                .when(smooth, |d| {
-                                    d.on_scroll(move |event, _, cx| {
-                                        let _ = scroll_view.update(cx, |app, cx| {
-                                            if app.desktop.nav.scroll.wheel(event.delta) {
-                                                cx.stop_propagation();
-                                                cx.notify();
-                                            }
-                                        });
-                                    })
+            let list = gpui::uniform_list(("tracks", list_id), count, move |range, _, cx| {
+                range
+                    .map(|i| {
+                        let row = &rows[i];
+                        let track = &tracks[row.index];
+                        let album = track
+                            .album
+                            .as_ref()
+                            .and_then(|a| a.title.as_deref())
+                            .unwrap_or_default();
+                        let scroll_view = weak.clone();
+                        let mut line = div()
+                            .id(("row", i))
+                            .when(smooth, |d| {
+                                d.on_scroll(move |event, _, cx| {
+                                    let _ = scroll_view.update(cx, |app, cx| {
+                                        if app.desktop.nav.scroll.wheel(event.delta) {
+                                            cx.stop_propagation();
+                                            cx.notify();
+                                        }
+                                    });
                                 })
-                                .flex()
-                                .items_center()
-                                .w_full()
-                                .h(px(if compact { 42. } else { 58. }))
-                                .px(px(if t.small { 8. } else { 16. }))
-                                .gap(px(if t.small { 8. } else { 14. }))
-                                .rounded(px(5.))
-                                .when(i % 2 == 0, |d| d.bg(t.card))
-                                .hover(move |d| d.bg(t.hover));
-                            let title = if grouped {
-                                group(track, tab).unwrap().1
+                            })
+                            .flex()
+                            .items_center()
+                            .w_full()
+                            .h(px(if compact { 42. } else { 58. }))
+                            .px(px(if t.small { 8. } else { 16. }))
+                            .gap(px(if t.small { 8. } else { 14. }))
+                            .rounded(px(5.))
+                            .when(i % 2 == 0, |d| d.bg(t.card))
+                            .hover(move |d| d.bg(t.hover));
+                        let title = if grouped {
+                            group(track, tab).unwrap().1
+                        } else {
+                            track.title.clone()
+                        };
+                        let artist_group = grouped && tab == Tab::Artists;
+                        if !compact && artist_group {
+                            line = line.child(cover(&title, true));
+                        } else if !artist_group {
+                            let art = track
+                                .artwork()
+                                .and_then(|url| covers.get(url, &client, &weak, cx));
+                            if let Some(image) = art {
+                                line = line.child(
+                                    gpui::img(image)
+                                        .size(px(if compact { 30. } else { 38. }))
+                                        .flex_shrink_0()
+                                        .rounded(px(5.)),
+                                );
                             } else {
-                                track.title.clone()
-                            };
-                            let artist_group = grouped && tab == Tab::Artists;
-                            if !compact && artist_group {
-                                line = line.child(cover(&title, true));
-                            } else if !artist_group {
-                                let art = track
-                                    .artwork()
-                                    .and_then(|url| covers.get(url, &client, &weak, cx));
-                                if let Some(image) = art {
-                                    line = line.child(
-                                        gpui::img(image)
-                                            .size(px(if compact { 30. } else { 38. }))
-                                            .flex_shrink_0()
-                                            .rounded(px(5.)),
-                                    );
+                                let name = if album.is_empty() {
+                                    &track.artist
                                 } else {
-                                    let name = if album.is_empty() {
-                                        &track.artist
-                                    } else {
-                                        album
-                                    };
-                                    line = line.child(
-                                        cover(name, false).when(compact, |d| d.size(px(30.))),
-                                    );
-                                }
+                                    album
+                                };
+                                line = line
+                                    .child(cover(name, false).when(compact, |d| d.size(px(30.))));
                             }
-                            let artist = !grouped || tab == Tab::Albums;
+                        }
+                        let artist = !grouped || tab == Tab::Albums;
+                        line = line.child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child(title),
+                                )
+                                .when(artist && (!compact || t.small), |d| {
+                                    d.child(
+                                        div()
+                                            .truncate()
+                                            .text_size(px(12.))
+                                            .line_height(px(16.))
+                                            .text_color(t.muted)
+                                            .child(track.artist.clone()),
+                                    )
+                                }),
+                        );
+                        if compact && artist && !t.small {
                             line = line.child(
                                 div()
                                     .flex_1()
-                                    .min_w_0()
-                                    .child(
-                                        div()
-                                            .truncate()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .child(title),
-                                    )
-                                    .when(artist && (!compact || t.small), |d| {
-                                        d.child(
-                                            div()
-                                                .truncate()
-                                                .text_size(px(12.))
-                                                .line_height(px(16.))
-                                                .text_color(t.muted)
-                                                .child(track.artist.clone()),
-                                        )
-                                    }),
+                                    .truncate()
+                                    .text_color(t.muted)
+                                    .child(track.artist.clone()),
                             );
-                            if compact && artist && !t.small {
-                                line = line.child(
+                        }
+                        let view = weak.clone();
+                        if grouped {
+                            let target = group(track, tab);
+                            line.cursor_pointer()
+                                .child(div().text_color(t.muted).child(row.count.to_string()))
+                                .child(icon("\u{e76c}", 12.))
+                                .on_click(move |_, _, cx| {
+                                    let _ = view.update(cx, |a, cx| {
+                                        a.desktop.nav.group = target.clone();
+                                        a.desktop.nav.scroll = Default::default();
+                                        a.desktop.nav.search = Default::default();
+                                        cx.notify();
+                                    });
+                                })
+                        } else {
+                            let duration = track
+                                .duration
+                                .map(|d| format!("{}:{:02}", d / 60, d % 60))
+                                .unwrap_or_default();
+                            line.when(!t.small, |d| {
+                                d.child(
                                     div()
                                         .flex_1()
+                                        .min_w_0()
                                         .truncate()
                                         .text_color(t.muted)
-                                        .child(track.artist.clone()),
-                                );
-                            }
-                            let view = weak.clone();
-                            if grouped {
-                                let target = group(track, tab);
-                                line.cursor_pointer()
-                                    .child(div().text_color(t.muted).child(row.count.to_string()))
-                                    .child(icon("\u{e76c}", 12.))
-                                    .on_click(move |_, _, cx| {
-                                        let _ = view.update(cx, |a, cx| {
-                                            a.desktop.nav.group = target.clone();
-                                            a.desktop.nav.scroll = Default::default();
-                                            a.desktop.nav.search.clear();
-                                            a.desktop.nav.typing = false;
-                                            cx.notify();
-                                        });
-                                    })
-                            } else {
-                                let duration = track
-                                    .duration
-                                    .map(|d| format!("{}:{:02}", d / 60, d % 60))
-                                    .unwrap_or_default();
-                                line.when(!t.small, |d| {
-                                    d.child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .truncate()
-                                            .text_color(t.muted)
-                                            .child(album.to_owned()),
-                                    )
-                                })
-                                .child(div().text_color(t.muted).text_size(px(13.)).child(duration))
-                                .when_some(key(track), |d, k| {
-                                    let liked = stars.contains(&k);
-                                    d.child(
-                                        div()
-                                            .id(("heart", i))
-                                            .size(px(32.))
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .cursor_pointer()
-                                            .text_color(if liked { t.accent } else { t.muted })
-                                            .hover(move |d| d.text_color(t.accent))
-                                            .child(icon(
-                                                if liked { "\u{eb52}" } else { "\u{eb51}" },
-                                                16.,
-                                            ))
-                                            .on_click(move |_, _, cx| {
-                                                let _ = view.update(cx, |a, cx| {
-                                                    a.desktop.star(k);
-                                                    cx.notify();
-                                                });
-                                            }),
-                                    )
-                                })
-                            }
-                        })
-                        .collect()
-                })
-                .track_scroll(&n.scroll.handle)
-                .w_full()
-                .flex_1()
-                .min_h_0(),
-            )
-        };
-        body.child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(8.))
-                .mt(px(10.))
-                .text_size(px(12.))
-                .text_color(t.muted)
-                .child(t.label(s.loaded))
-                .child(match lib.total {
-                    Some(total) => format!("{} / {total}", tracks.len()),
-                    None => tracks.len().to_string(),
-                })
-                .when(lib.next.is_some() && lib.page_error.is_none(), |d| {
-                    d.child(div().text_color(t.accent).child(t.label(s.loading)))
-                })
-                .when(
-                    !t.small
-                        && lib.page_error.is_none()
-                        && lib.next.is_none()
-                        && lib.total.is_some_and(|n| n > tracks.len() as u64),
-                    |d| d.child(t.label(s.count_diff)),
-                )
-                .when(lib.page_error.is_some(), |d| {
-                    d.when(!t.small, |d| d.child(t.label(s.page_error))).child(
-                        t.button(s.retry)
-                            .id("retry-page")
-                            .on_click(cx.listener(|a, _, _, cx| {
-                            if matches!(&a.state,crate::State::SignedIn(lib) if lib.next.is_some())
-                            {
-                                a.load_pages(cx);
-                            } else {
-                                a.prepare(crate::library::Refresh::Full, cx);
-                            }
-                        })),
-                    )
-                })
-                .when(n.page == Page::Favorites && !t.small, |d| {
-                    d.child(t.label(s.local))
-                }),
-        )
+                                        .child(album.to_owned()),
+                                )
+                            })
+                            .child(div().text_color(t.muted).text_size(px(13.)).child(duration))
+                        }
+                    })
+                    .collect()
+            })
+            .track_scroll(&n.scroll.handle)
+            .flex_1()
+            .min_w_0()
+            .h_full();
+            body.child(div().flex().flex_1().min_h_0().child(list).child(
+                n.scroll.bar(t.muted).on_mouse_down(
+                    gpui::MouseButton::Left,
+                    cx.listener(|a, event: &gpui::MouseDownEvent, _, cx| {
+                        a.desktop.nav.scroll.begin_drag(event.position.y);
+                        cx.notify();
+                    }),
+                ),
+            ))
+        }
     }
 }
 
@@ -1229,7 +1171,7 @@ impl Desktop {
 mod tests {
     use super::*;
     #[test]
-    fn tabs_search_and_favorites_use_the_same_tracks() {
+    fn tabs_search_the_same_tracks() {
         let tracks: Vec<Track> = serde_json::from_str(
             r#"[
             {"id":1,"owner_id":5,"title":"One","artist":"Группа","album":{"title":"First"}},
@@ -1246,10 +1188,10 @@ mod tests {
         d.nav.group = None;
         d.nav.tab = Tab::Albums;
         assert_eq!(d.rows(&tracks).len(), 2);
-        d.nav.search = "ГРУП".to_owned();
+        d.nav.search.text = "ГРУП".to_owned();
         assert_eq!(d.rows(&tracks).len(), 1);
-        d.navigate(Page::Favorites);
-        d.favorites.insert((6, 1));
+        d.navigate(Page::Music);
+        d.nav.search.text = "Three".to_owned();
         let rows = d.rows(&tracks);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].index, 2);
