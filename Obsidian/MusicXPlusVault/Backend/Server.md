@@ -15,4 +15,10 @@
 
 ## Конфигурация
 
-Проверь секцию `Jwt` и строку подключения `influxdb` в конфигурации `server-dotnet/MusicX.Server/appsettings.json` с учётом окружения. Значения секретов не копируй. `docker-compose.yml` собирает сервер через `server-dotnet/Dockerfile` с контекстом в корне репозитория и связывает сервер, InfluxDB, [[Delivery/Site|сайт]] и Traefik. Данные InfluxDB размещаются в томе.
+Проверь секцию `Jwt` и строку подключения `influxdb` в конфигурации `server-dotnet/MusicX.Server/appsettings.json` с учётом окружения. Значения секретов не копируй.
+
+## Сборка и контейнеры
+
+Команды для [[Delivery/Build|локальной сборки]] запускаются из `server-dotnet`. Для Docker контекстом служит корень репозитория, поскольку `server-dotnet/Dockerfile` копирует общие библиотеки из `client-dotnet/`.
+
+`docker-compose.yml` связывает сервер, InfluxDB, [[Delivery/Site|сайт]] и Traefik. Конфигурация InfluxDB подключается из `server-dotnet/influxdb-config.yml`, данные хранятся в томе.

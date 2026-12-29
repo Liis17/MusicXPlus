@@ -6,7 +6,7 @@
 
 ## Проекты
 
-В `client-dotnet/MusicX.sln` входят первые девять проектов. Сайт собирается отдельно.
+В `client-dotnet/MusicX.sln` входят восемь проектов из `client-dotnet/` и сервер из `server-dotnet/`. Сервер ссылается на `client-dotnet/MusicX.Shared`, а через него использует `client-dotnet/SignalR.Protobuf`. Для [[Delivery/Build|сборки сервера]] нужны оба каталога. Сайт в `MusicX.Site/` собирается отдельно.
 
 | Проект | Стек и назначение | Зависимости внутри репозитория |
 |---|---|---|
