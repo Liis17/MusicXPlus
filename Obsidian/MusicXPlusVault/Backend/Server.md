@@ -1,0 +1,18 @@
+# Сервер MusicX
+
+[[Index|К началу]]
+
+В `MusicX.Server/Program.cs` приложение ASP.NET Core слушает порт 2024 на localhost в Debug и на всех интерфейсах в Release. Здесь регистрируются контроллеры, JWT, SignalR, сервисы сессий и клиент InfluxDB.
+
+| Маршрут | Поведение и источник |
+|---|---|
+| `GET /healthz` | Проверка состояния приложения. |
+| `POST /token` | Принимает числовой идентификатор в теле запроса и выдаёт JWT. Обработчик допускает анонимный вызов. Не считай сам факт выдачи подтверждением владения аккаунтом VK. |
+| `/hubs/listen` | Требует авторизации. См. [[Backend/ListenTogether]]. |
+| `/connect?id=…` | `MusicX.Server/Controllers/ConnectController.cs` отклоняет пустой идентификатор, а вне Debug проверяет владельца сессии. Страница `MusicX.Server/Views/Connect/Index.cshtml` открывает приглашение в клиенте. |
+| `/radio` | `MusicX.Server/Controllers/RadioController.cs` обслуживает список станций, создание, удаление и загрузку обложки. Клиент находится в `MusicX.Core/Services/UserRadioService.cs`. Создание и удаление используют GET, поэтому не вызывай их для проверки доступности. |
+| `POST /metrics/…/report` | `MusicX.Server/Controllers/MetricsController.cs` принимает событие и пишет метрики через InfluxDB. |
+
+## Конфигурация
+
+Проверь секцию `Jwt` и строку подключения `influxdb` в конфигурации `MusicX.Server/appsettings.json` с учётом окружения. Значения секретов не копируй. `docker-compose.yml` связывает сервер, InfluxDB, [[Delivery/Site|сайт]] и Traefik. Данные InfluxDB размещаются в томе.
