@@ -1,4 +1,5 @@
-﻿using System.Threading.Tasks;
+﻿using System;
+using System.Threading.Tasks;
 using System.Windows.Input;
 using MusicX.Services;
 using Wpf.Ui.Common;
@@ -9,7 +10,7 @@ public class CaptchaModalViewModel : BaseViewModel
 {
     private readonly NavigationService _navigationService;
 
-    public string ImageUrl { get; set; } = string.Empty;
+    public Uri? ImageUri { get; set; }
     public ICommand SolveCommand { get; }
     public ICommand CloseCommand { get; }
 
@@ -28,7 +29,7 @@ public class CaptchaModalViewModel : BaseViewModel
         _navigationService.CloseModal();
     }
 
-    private void ExecuteSolve(object obj)
+    private void ExecuteSolve(object? obj)
     {
         CompletionSource.SetResult(obj as string);
         _navigationService.CloseModal();
