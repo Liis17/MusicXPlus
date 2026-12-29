@@ -1,5 +1,7 @@
 #![windows_subsystem = "windows"]
 
+mod auth;
+mod credentials;
 mod i18n;
 mod library;
 mod qr;
@@ -8,14 +10,15 @@ mod tray;
 
 use i18n::Language;
 
-gpui::actions!(musicx, [Quit, Paste, SignIn]);
+gpui::actions!(musicx, [Quit, Submit]);
 
 use gpui::{
     App, Bounds, Context, FontWeight, TitlebarOptions, Window, WindowAppearance,
     WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowOptions, div, prelude::*,
     px, rgb, rgba, size, svg,
 };
-use std::time::Instant;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 use windows::{
     Foundation::TypedEventHandler,
     UI::ViewManagement::{UIColorType, UISettings},
@@ -27,18 +30,32 @@ struct Login {
     theme_changed: Option<Instant>,
     colors: Option<UISettings>,
     state: State,
-    token: Option<std::sync::Arc<library::Token>>,
+    session: Option<auth::Session>,
     task: Option<gpui::Task<()>>,
     focus: gpui::FocusHandle,
 }
 
 enum State {
-    Ready,
-    BadPaste(library::PasteError),
-    Failed(library::Error),
-    Qr(qr::Status),
+    LoadingQr(Instant),
+    Qr {
+        image: Arc<gpui::RenderImage>,
+    },
+    Expired,
+    Cancelled,
+    QrError,
+    QrNotConfigured,
+    Otp {
+        auth: Arc<auth::Auth>,
+        qr: auth::Qr,
+        image: Arc<gpui::RenderImage>,
+        expires: Instant,
+        code: String,
+        error: bool,
+        submitting: bool,
+    },
     Preparing(Instant),
     SignedIn(library::Library),
+    Failed(library::Error),
 }
 
 fn system_colors(cx: &mut Context<Login>) -> Option<UISettings> {
@@ -105,81 +122,292 @@ fn titlebar(maximized: bool, dark: bool) -> impl IntoElement {
 }
 
 impl Login {
-    fn paste(&mut self, cx: &mut Context<Self>) {
-        let qr = match self.state {
-            State::Qr(qr::Status::Checking) | State::Preparing(_) | State::SignedIn(_) => return,
-            State::Qr(_) => true,
-            _ => false,
-        };
-        if qr {
-            self.state = State::Qr(qr::Status::Checking);
-        } else {
-            self.token = None;
-            self.state = State::Ready;
-        }
-        let clipboard = cx.read_from_clipboard_async();
+    fn restore(&mut self, cx: &mut Context<Self>) {
         self.task = Some(cx.spawn(async move |view, cx| {
-            let item = clipboard.await.ok().flatten();
-            if qr {
-                let status = smol::unblock(move || qr::check(item)).await;
-                let _ = view.update(cx, |this, cx| {
-                    this.state = State::Qr(status);
-                    cx.notify();
-                });
-            } else {
-                let token = item
-                    .and_then(|item| {
-                        item.into_entries().find_map(|entry| match entry {
-                            gpui::ClipboardEntry::String(value) => {
-                                Some(library::Token::parse(value.text()))
-                            }
-                            _ => None,
-                        })
-                    })
-                    .unwrap_or(Err(library::PasteError::Invalid));
-                let _ = view.update(cx, |this, cx| {
-                    match token {
-                        Ok(token) => this.token = Some(std::sync::Arc::new(token)),
-                        Err(error) => this.state = State::BadPaste(error),
-                    }
-                    cx.notify();
-                });
-            }
-        }));
-        cx.notify();
-    }
-
-    fn sign_in(&mut self, cx: &mut Context<Self>) {
-        let Some(token) = self.token.clone() else {
-            return;
-        };
-        if matches!(self.state, State::Preparing(_)) {
-            return;
-        }
-        self.state = State::Preparing(Instant::now());
-        self.task = Some(cx.spawn(async move |view, cx| {
-            let result = smol::unblock(move || library::prepare(&token)).await;
-            let _ = view.update(cx, |this, cx| {
-                this.state = match result {
-                    Ok(library) => State::SignedIn(library),
-                    Err(error) => {
-                        if !matches!(error, library::Error::Unavailable | library::Error::Timeout) {
-                            this.token = None;
-                        }
-                        State::Failed(error)
-                    }
-                };
-                cx.notify();
+            let saved = smol::unblock(credentials::load).await;
+            let _ = view.update(cx, |this, cx| match saved {
+                Ok(Some(session)) => {
+                    this.session = Some(session);
+                    this.prepare(cx);
+                }
+                _ => this.start_qr(false, cx),
             });
         }));
         cx.notify();
     }
 
-    fn reset(&mut self, cx: &mut Context<Self>) {
+    fn prepare(&mut self, cx: &mut Context<Self>) {
+        let Some(session) = self.session.as_ref() else {
+            self.start_qr(false, cx);
+            return;
+        };
+        let token = session.access_token.clone();
+        let user_id = session.user_id;
         self.task = None;
-        self.token = None;
-        self.state = State::Ready;
+        self.state = State::Preparing(Instant::now());
+        self.task = Some(cx.spawn(async move |view, cx| {
+            let result = smol::unblock(move || library::prepare(&token, user_id)).await;
+            let retry_qr = view
+                .update(cx, |this, cx| {
+                    match result {
+                        Ok(library) => this.state = State::SignedIn(library),
+                        Err(library::Error::InvalidToken) => {
+                            this.session = None;
+                            let _ = credentials::clear();
+                            return true;
+                        }
+                        Err(error) => this.state = State::Failed(error),
+                    }
+                    cx.notify();
+                    false
+                })
+                .unwrap_or(false);
+            if retry_qr {
+                let _ = view.update(cx, |this, cx| this.start_qr(false, cx));
+            }
+        }));
         cx.notify();
+    }
+
+    fn start_qr(&mut self, force_regenerate: bool, cx: &mut Context<Self>) {
+        self.task = None;
+        self.state = State::LoadingQr(Instant::now());
+        self.task = Some(cx.spawn(async move |view, cx| {
+            let started = smol::unblock(move || {
+                let auth = Arc::new(auth::Auth::new()?);
+                let qr = auth.start_qr(force_regenerate)?;
+                Ok::<_, auth::Error>((auth, qr))
+            })
+            .await;
+            let (auth, qr) = match started {
+                Ok(started) => started,
+                Err(error) => {
+                    let _ = view.update(cx, |this, cx| {
+                        this.state = if error == auth::Error::NotConfigured {
+                            State::QrNotConfigured
+                        } else {
+                            State::QrError
+                        };
+                        cx.notify();
+                    });
+                    return;
+                }
+            };
+            let Some(image) = qr::image(&qr.url) else {
+                let _ = view.update(cx, |this, cx| {
+                    this.state = State::QrError;
+                    cx.notify();
+                });
+                return;
+            };
+            let expires = Instant::now() + Duration::from_secs(qr.expires_in.max(30));
+            let _ = view.update(cx, |this, cx| {
+                this.start_poll(auth, qr, image, expires, cx);
+            });
+        }));
+        cx.notify();
+    }
+
+    fn start_poll(
+        &mut self,
+        auth: Arc<auth::Auth>,
+        qr: auth::Qr,
+        image: Arc<gpui::RenderImage>,
+        expires: Instant,
+        cx: &mut Context<Self>,
+    ) {
+        self.task = None;
+        self.state = State::Qr {
+            image: image.clone(),
+        };
+        self.task = Some(cx.spawn(async move |view, cx| {
+            let mut failures = 0;
+            loop {
+                smol::unblock(|| std::thread::sleep(Duration::from_secs(2))).await;
+                let poll_auth = auth.clone();
+                let poll_qr = qr.clone();
+                let poll = smol::unblock(move || poll_auth.poll(&poll_qr)).await;
+                match poll {
+                    Ok(auth::Poll::Waiting) => {
+                        failures = 0;
+                        if Instant::now() >= expires {
+                            let _ = view.update(cx, |this, cx| {
+                                this.state = State::Expired;
+                                cx.notify();
+                            });
+                            break;
+                        }
+                    }
+                    Ok(auth::Poll::Scanned) => {
+                        let state_auth = auth.clone();
+                        let state_qr = qr.clone();
+                        let state_image = image.clone();
+                        let _ = view.update(cx, |this, cx| {
+                            this.state = State::Otp {
+                                auth: state_auth,
+                                qr: state_qr,
+                                image: state_image,
+                                expires,
+                                code: String::new(),
+                                error: false,
+                                submitting: false,
+                            };
+                            cx.notify();
+                        });
+                        break;
+                    }
+                    Ok(auth::Poll::Expired) => {
+                        let _ = view.update(cx, |this, cx| {
+                            this.state = State::Expired;
+                            cx.notify();
+                        });
+                        break;
+                    }
+                    Ok(auth::Poll::Confirmed(session)) => {
+                        let saved = session.clone();
+                        let _ = view.update(cx, |this, cx| {
+                            this.session = Some(saved);
+                            this.state = State::Preparing(Instant::now());
+                            cx.notify();
+                        });
+                        let to_save = session.clone();
+                        let _ = smol::unblock(move || credentials::save(&to_save)).await;
+                        let token = session.access_token.clone();
+                        let user_id = session.user_id;
+                        let result = smol::unblock(move || library::prepare(&token, user_id)).await;
+                        let _ = view.update(cx, |this, cx| {
+                            this.state = match result {
+                                Ok(library) => State::SignedIn(library),
+                                Err(library::Error::InvalidToken) => {
+                                    this.session = None;
+                                    let _ = credentials::clear();
+                                    State::Failed(library::Error::InvalidToken)
+                                }
+                                Err(error) => State::Failed(error),
+                            };
+                            cx.notify();
+                        });
+                        break;
+                    }
+                    Err(_) => {
+                        failures += 1;
+                        if failures >= 3 || Instant::now() >= expires {
+                            let _ = view.update(cx, |this, cx| {
+                                this.state = State::QrError;
+                                cx.notify();
+                            });
+                            break;
+                        }
+                    }
+                }
+            }
+        }));
+        cx.notify();
+    }
+
+    fn submit_code(&mut self, cx: &mut Context<Self>) {
+        let (auth, qr, image, expires, code) = match &mut self.state {
+            State::Otp {
+                auth,
+                qr,
+                image,
+                expires,
+                code,
+                error,
+                submitting,
+            } => {
+                if *submitting || code.len() != 6 {
+                    return;
+                }
+                *submitting = true;
+                *error = false;
+                (
+                    auth.clone(),
+                    qr.clone(),
+                    image.clone(),
+                    *expires,
+                    code.clone(),
+                )
+            }
+            _ => return,
+        };
+        let validate_auth = auth.clone();
+        let validate_qr = qr.clone();
+        self.task = Some(cx.spawn(async move |view, cx| {
+            let accepted = smol::unblock(move || validate_auth.validate(&validate_qr, &code)).await;
+            match accepted {
+                Ok(true) => {
+                    let _ = view.update(cx, |this, cx| {
+                        this.start_poll(auth, qr, image, expires, cx);
+                    });
+                }
+                _ => {
+                    let _ = view.update(cx, |this, cx| {
+                        if let State::Otp {
+                            code,
+                            error,
+                            submitting,
+                            ..
+                        } = &mut this.state
+                        {
+                            code.clear();
+                            *error = true;
+                            *submitting = false;
+                        }
+                        cx.notify();
+                    });
+                }
+            }
+        }));
+        cx.notify();
+    }
+
+    fn cancel(&mut self, cx: &mut Context<Self>) {
+        self.task = None;
+        self.state = State::Cancelled;
+        cx.notify();
+    }
+
+    fn logout(&mut self, cx: &mut Context<Self>) {
+        self.task = None;
+        self.session = None;
+        let _ = credentials::clear();
+        self.start_qr(false, cx);
+    }
+
+    fn key(&mut self, event: &gpui::KeyDownEvent, cx: &mut Context<Self>) {
+        let State::Otp {
+            code,
+            error,
+            submitting,
+            ..
+        } = &mut self.state
+        else {
+            return;
+        };
+        if *submitting {
+            return;
+        }
+        if event.keystroke.key == "backspace" {
+            if code.pop().is_some() {
+                *error = false;
+                cx.notify();
+            }
+            return;
+        }
+        if let Some(digit) = event
+            .keystroke
+            .key_char
+            .as_deref()
+            .and_then(|value| value.chars().next())
+            .filter(|c| c.is_ascii_digit())
+        {
+            if code.len() < 6 {
+                code.push(digit);
+                *error = false;
+                cx.notify();
+            }
+        }
     }
 
     fn content(
@@ -239,22 +467,19 @@ impl Login {
 
         use library::Error;
         let message = match &self.state {
-            State::Ready => text.intro,
-            State::BadPaste(library::PasteError::Invalid) => text.bad_paste,
-            State::BadPaste(library::PasteError::TooShort) => text.short_token,
+            State::LoadingQr(_) => text.qr_loading,
+            State::Qr { .. } => text.qr_hint,
+            State::Expired => text.qr_expired,
+            State::Cancelled => text.qr_cancelled,
+            State::QrError => text.qr_error,
+            State::QrNotConfigured => text.qr_not_configured,
+            State::Otp { error: true, .. } => text.code_error,
+            State::Otp { .. } => text.code_hint,
             State::Failed(Error::InvalidToken) => text.invalid,
             State::Failed(Error::Restricted | Error::Unsupported) => text.denied,
             State::Failed(Error::Unavailable) => text.network,
             State::Failed(Error::Timeout) => text.timeout,
             State::Preparing(_) => text.media,
-            State::Qr(status) => match status {
-                qr::Status::Ready => text.qr_hint,
-                qr::Status::Checking => text.qr_checking,
-                qr::Status::NoImage => text.qr_no_image,
-                qr::Status::Invalid => text.qr_invalid,
-                qr::Status::NotFound => text.qr_missing,
-                qr::Status::Found => text.qr_result,
-            },
             State::SignedIn(library) => match &library.tracks {
                 Ok(tracks) if tracks.is_empty() => text.empty,
                 Ok(_) => text.tracks,
@@ -264,6 +489,27 @@ impl Login {
                 Err(Error::Timeout) => text.timeout,
                 Err(Error::Unavailable) => text.unavailable,
             },
+        };
+        let progress = |started: Instant| {
+            let phase = (started.elapsed().as_secs_f32() / 1.4).fract();
+            let left = 388. * phase * phase * (3. - 2. * phase) - 88.;
+            div()
+                .relative()
+                .mt(px(24.))
+                .w(px(300.))
+                .h(px(4.))
+                .rounded_full()
+                .overflow_hidden()
+                .bg(secondary.opacity(0.18))
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(left))
+                        .w(px(88.))
+                        .h_full()
+                        .rounded_full()
+                        .bg(accent),
+                )
         };
         let card = div()
             .w(px(368.))
@@ -309,9 +555,8 @@ impl Login {
                     .line_height(px(30.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(match &self.state {
-                        State::Preparing(_) => animated(text.preparing),
-                        State::Qr(qr::Status::Found) => animated(text.qr_found),
-                        State::Qr(_) => animated(text.qr_check),
+                        State::Preparing(_) | State::LoadingQr(_) => animated(text.preparing),
+                        State::Otp { .. } => animated(text.code_title),
                         State::SignedIn(library) => div()
                             .max_w(px(300.))
                             .truncate()
@@ -328,67 +573,87 @@ impl Login {
                     .child(animated(message)),
             );
         let card = match &self.state {
-            State::Qr(status) => card
+            State::LoadingQr(started) | State::Preparing(started) => card.child(progress(*started)),
+            State::Qr { image, .. } => card
                 .child(
                     div()
-                        .id("paste-screenshot")
+                        .mt(px(18.))
+                        .p(px(8.))
+                        .rounded(px(8.))
+                        .bg(rgb(0xffffff))
+                        .child(gpui::img(image.clone()).size(px(220.))),
+                )
+                .child(
+                    div()
+                        .mt(px(12.))
+                        .text_color(secondary)
+                        .child(animated(text.qr_waiting)),
+                )
+                .child(
+                    button(text.qr_refresh, true)
+                        .id("qr-refresh")
+                        .mt(px(14.))
+                        .on_click(cx.listener(|this, _, _, cx| this.start_qr(true, cx))),
+                )
+                .child(
+                    button(text.cancel, false)
+                        .id("qr-cancel")
+                        .mt(px(8.))
+                        .on_click(cx.listener(|this, _, _, cx| this.cancel(cx))),
+                ),
+            State::QrNotConfigured => card,
+            State::Expired | State::Cancelled | State::QrError => card.child(
+                button(text.qr_refresh, true)
+                    .id("qr-retry")
+                    .mt(px(20.))
+                    .on_click(cx.listener(|this, _, _, cx| this.start_qr(true, cx))),
+            ),
+            State::Otp {
+                code,
+                error,
+                submitting,
+                ..
+            } => {
+                let display = (0..6)
+                    .map(|i| {
+                        code.chars()
+                            .nth(i)
+                            .map(|c| c.to_string())
+                            .unwrap_or_else(|| "·".to_owned())
+                    })
+                    .collect::<Vec<_>>()
+                    .join("  ");
+                card.child(
+                    div()
                         .mt(px(20.))
                         .w_full()
-                        .h(px(96.))
+                        .h(px(56.))
                         .flex()
-                        .flex_col()
                         .items_center()
                         .justify_center()
-                        .gap(px(6.))
                         .rounded(px(6.))
                         .bg(surface)
-                        .child(
-                            div()
-                                .font_family("Segoe Fluent Icons")
-                                .text_size(px(24.))
-                                .text_color(accent)
-                                .child("\u{e77f}"),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .gap(px(10.))
-                                .child(animated(text.qr_paste))
-                                .child(div().text_color(secondary).child("Ctrl+V")),
-                        )
-                        .when(*status != qr::Status::Checking, |s| {
-                            s.cursor_pointer()
-                                .hover(|s| s.bg(accent.opacity(0.12)))
-                                .on_click(cx.listener(|this, _, _, cx| this.paste(cx)))
+                        .border_b_2()
+                        .border_color(if *error { rgb(0xd13438) } else { accent })
+                        .text_size(px(24.))
+                        .child(display),
+                )
+                .child(
+                    button(text.code_submit, true)
+                        .id("code-submit")
+                        .mt(px(14.))
+                        .when(code.len() != 6 || *submitting, |s| {
+                            s.opacity(0.45).cursor_default()
+                        })
+                        .when(code.len() == 6 && !*submitting, |s| {
+                            s.on_click(cx.listener(|this, _, _, cx| this.submit_code(cx)))
                         }),
                 )
                 .child(
-                    button(text.back, false)
-                        .id("qr-back")
-                        .mt(px(10.))
-                        .on_click(cx.listener(|this, _, _, cx| this.reset(cx))),
-                ),
-            State::Preparing(started) => {
-                let phase = (started.elapsed().as_secs_f32() / 1.4).fract();
-                let left = 388. * phase * phase * (3. - 2. * phase) - 88.;
-                card.child(
-                    div()
-                        .relative()
-                        .mt(px(24.))
-                        .w(px(300.))
-                        .h(px(4.))
-                        .rounded_full()
-                        .overflow_hidden()
-                        .bg(secondary.opacity(0.18))
-                        .child(
-                            div()
-                                .absolute()
-                                .left(px(left))
-                                .w(px(88.))
-                                .h_full()
-                                .rounded_full()
-                                .bg(accent),
-                        ),
+                    button(text.cancel, false)
+                        .id("code-cancel")
+                        .mt(px(8.))
+                        .on_click(cx.listener(|this, _, _, cx| this.cancel(cx))),
                 )
             }
             State::SignedIn(library) => card
@@ -434,70 +699,28 @@ impl Login {
                     button(text.refresh, true)
                         .id("refresh")
                         .mt(px(14.))
-                        .on_click(cx.listener(|this, _, _, cx| this.sign_in(cx))),
+                        .on_click(cx.listener(|this, _, _, cx| this.prepare(cx))),
                 )
                 .child(
                     button(text.logout, false)
                         .id("logout")
                         .mt(px(8.))
-                        .on_click(cx.listener(|this, _, _, cx| this.reset(cx))),
+                        .on_click(cx.listener(|this, _, _, cx| this.logout(cx))),
                 ),
-            _ => card
+            State::Failed(_) => card
+                .when(self.session.is_some(), |card| {
+                    card.child(
+                        button(text.retry, true)
+                            .id("retry")
+                            .mt(px(20.))
+                            .on_click(cx.listener(|this, _, _, cx| this.prepare(cx))),
+                    )
+                })
                 .child(
-                    div()
-                        .mt(px(20.))
-                        .flex()
-                        .items_center()
-                        .gap(px(10.))
-                        .w_full()
-                        .child(
-                            div()
-                                .id("paste-token")
-                                .flex_1()
-                                .flex()
-                                .h(px(40.))
-                                .items_center()
-                                .justify_between()
-                                .px(px(12.))
-                                .rounded(px(5.))
-                                .bg(surface)
-                                .border_b_2()
-                                .border_color(accent)
-                                .cursor_pointer()
-                                .hover(|s| s.bg(accent.opacity(0.12)))
-                                .child(if self.token.is_some() {
-                                    div().child("••••••••••••").into_any_element()
-                                } else {
-                                    animated(text.paste)
-                                })
-                                .child(div().text_color(secondary).child("Ctrl+V"))
-                                .on_click(cx.listener(|this, _, _, cx| this.paste(cx))),
-                        )
-                        .when(self.token.is_some(), |row| {
-                            row.child(
-                                link(text.clear)
-                                    .id("clear")
-                                    .on_click(cx.listener(|this, _, _, cx| this.reset(cx))),
-                            )
-                        }),
-                )
-                .child(
-                    button(text.login, true)
-                        .id("login")
-                        .mt(px(14.))
-                        .when(self.token.is_none(), |s| s.opacity(0.45).cursor_default())
-                        .when(self.token.is_some(), |s| {
-                            s.on_click(cx.listener(|this, _, _, cx| this.sign_in(cx)))
-                        }),
-                )
-                .child(
-                    link(text.qr_check)
-                        .id("qr-check")
-                        .mt(px(16.))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.reset(cx);
-                            this.state = State::Qr(qr::Status::Ready);
-                        })),
+                    button(text.qr_login, false)
+                        .id("qr-login")
+                        .mt(px(10.))
+                        .on_click(cx.listener(|this, _, _, cx| this.logout(cx))),
                 ),
         };
         div()
@@ -558,7 +781,7 @@ impl Render for Login {
             WindowAppearance::Dark | WindowAppearance::VibrantDark
         );
         let frame = self.scramble.as_ref().and_then(scramble::Scramble::frame);
-        if frame.is_some() || matches!(self.state, State::Preparing(_)) {
+        if frame.is_some() || matches!(self.state, State::Preparing(_) | State::LoadingQr(_)) {
             window.request_animation_frame();
         } else {
             self.scramble = None;
@@ -568,12 +791,8 @@ impl Render for Login {
             .size_full()
             .track_focus(&self.focus)
             .key_context("Login")
-            .on_action(cx.listener(|this, _: &Paste, _, cx| this.paste(cx)))
-            .on_action(cx.listener(|this, _: &SignIn, _, cx| {
-                if !matches!(this.state, State::SignedIn(_)) {
-                    this.sign_in(cx);
-                }
-            }));
+            .on_key_down(cx.listener(|this, event, _, cx| this.key(event, cx)))
+            .on_action(cx.listener(|this, _: &Submit, _, cx| this.submit_code(cx)));
         if let Some(start) = self.theme_changed {
             let t = start.elapsed().as_secs_f32() / 0.55;
             if t < 1. {
@@ -649,8 +868,7 @@ fn main() {
         cx.on_action(|_: &Quit, cx| cx.quit());
         cx.bind_keys([
             gpui::KeyBinding::new("ctrl-q", Quit, None),
-            gpui::KeyBinding::new("ctrl-v", Paste, Some("Login")),
-            gpui::KeyBinding::new("enter", SignIn, Some("Login")),
+            gpui::KeyBinding::new("enter", Submit, Some("Login")),
         ]);
         let bounds = Bounds::centered(None, size(px(1280.), px(720.)), cx);
         cx.open_window(
@@ -667,7 +885,7 @@ fn main() {
             },
             |window, cx| {
                 tray::install(window);
-                cx.new(|cx| {
+                let view = cx.new(|cx| {
                     cx.observe_window_appearance(window, |view: &mut Login, _, cx| {
                         view.theme_changed = Some(Instant::now());
                         cx.notify();
@@ -680,12 +898,14 @@ fn main() {
                         scramble: None,
                         theme_changed: None,
                         colors: system_colors(cx),
-                        state: State::Ready,
-                        token: None,
+                        state: State::LoadingQr(Instant::now()),
+                        session: None,
                         task: None,
                         focus,
                     }
-                })
+                });
+                view.update(cx, |this, cx| this.restore(cx));
+                view
             },
         )
         .detach_and_log_err(cx);

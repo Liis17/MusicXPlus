@@ -33,46 +33,6 @@ pub enum Error {
     Unavailable,
 }
 
-pub struct Token(String);
-
-#[derive(Debug, PartialEq)]
-pub enum PasteError {
-    Invalid,
-    TooShort,
-}
-
-impl Token {
-    pub fn parse(value: &str) -> Result<Self, PasteError> {
-        let value = value.trim();
-        if value.is_empty() || value.len() > 8192 {
-            return Err(PasteError::Invalid);
-        }
-        // Only join wrapped VK tokens, never arbitrary words or a second token.
-        let value = if value.starts_with("vk1.a.") {
-            let joined: String = value.lines().map(str::trim).collect();
-            if joined.matches("vk1.a.").count() != 1 {
-                return Err(PasteError::Invalid);
-            }
-            joined
-        } else {
-            value.to_owned()
-        };
-        // Accept just the token, never a redirect URL, cookie or authorization header.
-        let data = value.trim_end_matches('=');
-        if data.is_empty()
-            || !data
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"-._~+/".contains(&b))
-        {
-            return Err(PasteError::Invalid);
-        }
-        if data.len() < 20 {
-            return Err(PasteError::TooShort);
-        }
-        Ok(Self(value))
-    }
-}
-
 #[derive(Deserialize)]
 struct Profile {
     id: u64,
@@ -91,17 +51,17 @@ fn parse_profile(body: serde_json::Value) -> Result<Profile, Error> {
     Ok(profile)
 }
 
-pub fn prepare(token: &Token) -> Result<Library, Error> {
+pub fn prepare(token: &str, user_id: Option<u64>) -> Result<Library, Error> {
     let client = Client::builder()
         .timeout(Duration::from_secs(12))
         .no_proxy()
         .redirect(Policy::none())
         .build()
         .map_err(|_| Error::Unavailable)?;
-    let profile = parse_profile(request(&client, token, Method::Profile)?)?;
+    let profile = parse_profile(request(&client, token, user_id, Method::Profile)?)?;
     std::thread::scope(|scope| {
         let photo = scope.spawn(|| avatar(&client, profile.photo_200.as_deref()?));
-        let tracks = request(&client, token, Method::Tracks).and_then(parse_tracks);
+        let tracks = request(&client, token, user_id, Method::Tracks).and_then(parse_tracks);
         if matches!(tracks, Err(Error::InvalidToken)) {
             return Err(Error::InvalidToken);
         }
@@ -120,15 +80,26 @@ enum Method {
     Tracks,
 }
 
-fn build_request(client: &Client, token: &Token, method: Method) -> Result<Request, Error> {
-    let mut params = vec![("access_token", token.0.as_str()), ("v", "5.268")];
+fn build_request(
+    client: &Client,
+    token: &str,
+    user_id: Option<u64>,
+    method: Method,
+) -> Result<Request, Error> {
+    let mut params = vec![
+        ("access_token", token.to_owned()),
+        ("v", "5.268".to_owned()),
+    ];
     let url = match method {
         Method::Profile => {
-            params.push(("fields", "photo_200"));
+            if let Some(user_id) = user_id {
+                params.push(("user_ids", user_id.to_string()));
+            }
+            params.push(("fields", "photo_200".to_owned()));
             "https://api.vk.ru/method/users.get"
         }
         Method::Tracks => {
-            params.extend([("offset", "0"), ("count", "100")]);
+            params.extend([("offset", "0".to_owned()), ("count", "100".to_owned())]);
             "https://api.vk.ru/method/audio.get"
         }
     };
@@ -139,9 +110,14 @@ fn build_request(client: &Client, token: &Token, method: Method) -> Result<Reque
         .map_err(|_| Error::Unavailable)
 }
 
-fn request(client: &Client, token: &Token, method: Method) -> Result<serde_json::Value, Error> {
+fn request(
+    client: &Client,
+    token: &str,
+    user_id: Option<u64>,
+    method: Method,
+) -> Result<serde_json::Value, Error> {
     let result = client
-        .execute(build_request(client, token, method)?)
+        .execute(build_request(client, token, user_id, method)?)
         .map_err(|e| {
             if e.is_timeout() {
                 Error::Timeout
@@ -247,53 +223,14 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn paste_only_accepts_a_single_token() {
-        assert_eq!(
-            Token::parse("  vk1.a.demo-1234\r\n  5678_9ABC\r\n")
-                .unwrap()
-                .0,
-            "vk1.a.demo-12345678_9ABC"
-        );
-        for value in [
-            "",
-            "   ",
-            "a\nb",
-            "Bearer abc",
-            "Bearer vk1.a.demo-12345678_9ABC",
-            "vk1.a.demo-12345678_9ABC\nvk1.a.demo-12345678_9ABC",
-            "vk1.a.demo-12345678_9ABC some extra words",
-            "some random text that is not a token",
-            "access_token=abc",
-            "cookie=abc",
-            "https://example.org/#access_token=abc",
-            "a&b",
-        ] {
-            assert!(Token::parse(value).is_err());
-        }
-    }
-
-    #[test]
-    fn short_or_truncated_tokens_are_rejected_before_sign_in() {
-        assert_eq!(
-            Token::parse("vk1.a.short").err(),
-            Some(PasteError::TooShort)
-        );
-        assert_eq!(
-            Token::parse("1234567890123456789").err(),
-            Some(PasteError::TooShort)
-        );
-        assert!(Token::parse("12345678901234567890").is_ok());
-    }
-
-    #[test]
     fn token_is_only_in_the_form_body_for_vk_methods() {
         let client = Client::new();
-        let token = Token::parse("synthetic-token+value=").unwrap();
+        let token = "synthetic-token+value=";
         for (method, path, params) in [
-            (Method::Profile, "users.get", "fields=photo_200"),
+            (Method::Profile, "users.get", "user_ids=42&fields=photo_200"),
             (Method::Tracks, "audio.get", "offset=0&count=100"),
         ] {
-            let req = build_request(&client, &token, method).unwrap();
+            let req = build_request(&client, token, Some(42), method).unwrap();
             assert_eq!(req.method(), reqwest::Method::POST);
             assert_eq!(
                 req.url().as_str(),
