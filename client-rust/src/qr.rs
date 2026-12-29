@@ -41,7 +41,29 @@ pub fn check(item: Option<ClipboardItem>) -> Status {
         image.into_luma8()
     };
     // Only locate the grid. The payload is never decoded or passed to VK ID.
-    let mut prepared = rqrr::PreparedImage::prepare(gray);
+    if !rqrr::PreparedImage::prepare(gray.clone())
+        .detect_grids()
+        .is_empty()
+    {
+        return Status::Found;
+    }
+
+    // A small, antialiased finder pattern can disappear under adaptive thresholding.
+    // Retry with a fixed threshold, keeping the working image at most 2048 px wide/tall.
+    let (w, h) = gray.dimensions();
+    let (gray, threshold) = if w.max(h) <= 1024 {
+        (
+            image::imageops::resize(&gray, w * 2, h * 2, image::imageops::FilterType::Triangle),
+            128,
+        )
+    } else {
+        (gray, 160)
+    };
+    let mut prepared = rqrr::PreparedImage::prepare_from_bitmap(
+        gray.width() as usize,
+        gray.height() as usize,
+        |x, y| gray.get_pixel(x as u32, y as u32)[0] < threshold,
+    );
     if prepared.detect_grids().is_empty() {
         Status::NotFound
     } else {
@@ -53,6 +75,25 @@ pub fn check(item: Option<ClipboardItem>) -> Status {
 mod tests {
     use super::*;
     use image::{GrayImage, ImageFormat, Luma};
+
+    #[test]
+    fn finds_a_small_antialiased_qr() {
+        let large = qrcode::QrCode::with_version(
+            b"MusicX+ offline test",
+            qrcode::Version::Normal(6),
+            qrcode::EcLevel::H,
+        )
+        .unwrap()
+        .render::<Luma<u8>>()
+        .module_dimensions(10, 10)
+        .build();
+        let small =
+            image::imageops::resize(&large, 155, 155, image::imageops::FilterType::Triangle);
+        assert_eq!(
+            check(Some(screenshot(&small, ImageFormat::Png))),
+            Status::Found
+        );
+    }
 
     fn screenshot(image: &GrayImage, format: ImageFormat) -> ClipboardItem {
         let mut bytes = Cursor::new(Vec::new());
