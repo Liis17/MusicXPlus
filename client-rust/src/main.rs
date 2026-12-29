@@ -4,12 +4,13 @@ mod auth;
 mod credentials;
 mod i18n;
 mod library;
+mod qr;
 mod scramble;
 mod tray;
 
 use i18n::Language;
 
-gpui::actions!(musicx, [Quit]);
+gpui::actions!(musicx, [Quit, PasteScreenshot]);
 
 use gpui::{
     App, Bounds, Context, FontWeight, TitlebarOptions, Window, WindowAppearance,
@@ -30,10 +31,12 @@ struct Login {
     app_id: u64,
     state: State,
     task: Option<gpui::Task<()>>,
+    qr_focus: gpui::FocusHandle,
 }
 
 enum State {
     Ready,
+    Qr(qr::Status),
     Waiting,
     Preparing {
         started: Instant,
@@ -110,6 +113,26 @@ fn titlebar(maximized: bool, dark: bool) -> impl IntoElement {
 }
 
 impl Login {
+    fn paste_screenshot(&mut self, cx: &mut Context<Self>) {
+        let State::Qr(status) = &self.state else {
+            return;
+        };
+        if *status == qr::Status::Checking {
+            return;
+        }
+        self.state = State::Qr(qr::Status::Checking);
+        let clipboard = cx.read_from_clipboard_async();
+        self.task = Some(cx.spawn(async move |view, cx| {
+            let item = clipboard.await.ok().flatten();
+            let status = smol::unblock(move || qr::check(item)).await;
+            let _ = view.update(cx, |this, cx| {
+                this.state = State::Qr(status);
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
     fn start(&mut self, dark: bool, cx: &mut Context<Self>) {
         let app = self.app_id;
         let language = self.language;
@@ -256,6 +279,14 @@ impl Login {
         use auth::Error;
         let message = match &self.state {
             State::Ready => text.intro,
+            State::Qr(status) => match status {
+                qr::Status::Ready => text.qr_hint,
+                qr::Status::Checking => text.qr_checking,
+                qr::Status::NoImage => text.qr_no_image,
+                qr::Status::Invalid => text.qr_invalid,
+                qr::Status::NotFound => text.qr_missing,
+                qr::Status::Found => text.qr_separate,
+            },
             State::Waiting => text.waiting,
             State::Preparing { profile_loaded, .. } => {
                 if *profile_loaded {
@@ -325,6 +356,8 @@ impl Login {
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(match &self.state {
                         State::Preparing { .. } => animated(text.preparing),
+                        State::Qr(qr::Status::Found) => animated(text.qr_found),
+                        State::Qr(_) => animated(text.qr_check),
                         State::SignedIn(session, _) => div()
                             .max_w(px(300.))
                             .truncate()
@@ -341,6 +374,58 @@ impl Login {
                     .child(animated(message)),
             );
         let card = match &self.state {
+            State::Qr(status) => card
+                .child(
+                    div()
+                        .id("paste-screenshot")
+                        .mt(px(20.))
+                        .w_full()
+                        .h(px(96.))
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(6.))
+                        .rounded(px(6.))
+                        .bg(surface)
+                        .child(
+                            div()
+                                .font_family("Segoe Fluent Icons")
+                                .text_size(px(24.))
+                                .text_color(accent)
+                                .child("\u{e77f}"),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .gap(px(10.))
+                                .child(animated(text.qr_paste))
+                                .child(div().text_color(secondary).child("Ctrl+V")),
+                        )
+                        .when(*status != qr::Status::Checking, |s| {
+                            s.cursor_pointer()
+                                .hover(|s| s.bg(accent.opacity(0.12)))
+                                .on_click(cx.listener(|this, _, _, cx| this.paste_screenshot(cx)))
+                        }),
+                )
+                .when(*status == qr::Status::Found, |card| {
+                    card.child(
+                        button(text.login, true)
+                            .id("qr-vk-login")
+                            .mt(px(16.))
+                            .on_click(cx.listener(move |this, _, _, cx| this.start(dark, cx))),
+                    )
+                })
+                .child(
+                    button(text.back, false)
+                        .id("qr-back")
+                        .mt(px(10.))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.task = None;
+                            this.state = State::Ready;
+                            cx.notify();
+                        })),
+                ),
             State::Preparing { started, .. } => {
                 let phase = (started.elapsed().as_secs_f32() / 1.4).fract();
                 let left = 388. * phase * phase * (3. - 2. * phase) - 88.;
@@ -440,6 +525,16 @@ impl Login {
                         .on_click(cx.listener(move |this, _, _, cx| this.start(dark, cx))),
                 )
                 .child(
+                    button(text.qr_check, false)
+                        .id("qr-check")
+                        .mt(px(10.))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.state = State::Qr(qr::Status::Ready);
+                            window.focus(&this.qr_focus, cx);
+                            cx.notify();
+                        })),
+                )
+                .child(
                     button(text.signup, false)
                         .id("signup")
                         .mt(px(10.))
@@ -525,7 +620,15 @@ impl Render for Login {
             self.scramble = None;
         }
         let maximized = window.is_maximized();
-        let mut root = div().size_full();
+        let mut root = div()
+            .size_full()
+            .when(matches!(self.state, State::Qr(_)), |root| {
+                root.track_focus(&self.qr_focus)
+                    .key_context("QrCheck")
+                    .on_action(
+                        cx.listener(|this, _: &PasteScreenshot, _, cx| this.paste_screenshot(cx)),
+                    )
+            });
         if let Some(start) = self.theme_changed {
             let t = start.elapsed().as_secs_f32() / 0.55;
             if t < 1. {
@@ -599,7 +702,10 @@ impl Render for Login {
 fn main() {
     gpui_platform::application().run(|cx: &mut App| {
         cx.on_action(|_: &Quit, cx| cx.quit());
-        cx.bind_keys([gpui::KeyBinding::new("ctrl-q", Quit, None)]);
+        cx.bind_keys([
+            gpui::KeyBinding::new("ctrl-q", Quit, None),
+            gpui::KeyBinding::new("ctrl-v", PasteScreenshot, Some("QrCheck")),
+        ]);
         let bounds = Bounds::centered(None, size(px(1280.), px(720.)), cx);
         cx.open_window(
             WindowOptions {
@@ -629,6 +735,7 @@ fn main() {
                         app_id: auth::client_id(),
                         state: State::Ready,
                         task: None,
+                        qr_focus: cx.focus_handle(),
                     };
                     login.check(None, cx);
                     login
