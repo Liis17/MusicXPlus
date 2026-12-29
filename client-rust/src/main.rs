@@ -6,13 +6,14 @@ use gpui::{
     point, prelude::*, px, rgb, rgba, size, svg,
 };
 use qrcode::{Color, EcLevel, QrCode};
-use std::rc::Rc;
+use std::{rc::Rc, time::Instant};
 use windows::{
     Foundation::TypedEventHandler,
     UI::ViewManagement::{UIColorType, UISettings},
 };
 
 struct Login {
+    theme_changed: Option<Instant>,
     colors: Option<UISettings>,
     code: Rc<QrCode>,
     show_help: bool,
@@ -72,17 +73,7 @@ fn titlebar(maximized: bool, dark: bool) -> impl IntoElement {
         .w_full()
         .h(px(32.))
         .flex()
-        .child(
-            div()
-                .flex_1()
-                .h_full()
-                .flex()
-                .items_center()
-                .pl(px(14.))
-                .text_size(px(12.))
-                .window_control_area(Drag)
-                .child("MusicXPlus"),
-        )
+        .child(div().flex_1().h_full().window_control_area(Drag))
         .child(control(Min, "\u{e921}"))
         .child(control(
             Max,
@@ -146,12 +137,8 @@ fn qr_tile(code: Rc<QrCode>) -> impl IntoElement {
         )
 }
 
-impl Render for Login {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let dark = matches!(
-            window.appearance(),
-            WindowAppearance::Dark | WindowAppearance::VibrantDark
-        );
+impl Login {
+    fn content(&self, dark: bool, maximized: bool, cx: &mut Context<Self>) -> gpui::Div {
         let shade = if dark {
             UIColorType::AccentLight2
         } else {
@@ -190,7 +177,6 @@ impl Render for Login {
 
         div()
             .size_full()
-            .bg(rgba(if dark { 0x20202099 } else { 0xf3f3f399 }))
             .flex()
             .flex_col()
             .items_center()
@@ -199,7 +185,7 @@ impl Render for Login {
             .text_size(px(14.))
             .line_height(px(20.))
             .text_color(rgb(if dark { 0xffffff } else { 0x191919 }))
-            .child(titlebar(window.is_maximized(), dark))
+            .child(titlebar(maximized, dark))
             .child(
                 div()
                     .w(px(368.))
@@ -270,26 +256,81 @@ impl Render for Login {
     }
 }
 
+impl Render for Login {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let dark = matches!(
+            window.appearance(),
+            WindowAppearance::Dark | WindowAppearance::VibrantDark
+        );
+        let maximized = window.is_maximized();
+        let mut root = div().size_full();
+        if let Some(start) = self.theme_changed {
+            let t = start.elapsed().as_secs_f32() / 0.55;
+            if t < 1. {
+                window.request_animation_frame();
+                let front = t * t * (3. - 2. * t) * 1.2 - 0.1;
+                let width = window.viewport_size().width;
+                let split = (width * front.clamp(0., 1.)).round();
+                // Keep both layouts full-size as the soft edge crosses the window.
+                let old = rgb(if dark { 0xf3f3f3 } else { 0x202020 });
+                root = root.bg(gpui::linear_gradient(
+                    90.,
+                    gpui::linear_color_stop(gpui::transparent_black(), front - 0.1),
+                    gpui::linear_color_stop(old, front + 0.1),
+                ));
+                for (id, theme, left, right) in
+                    [("new", dark, px(0.), split), ("old", !dark, split, width)]
+                {
+                    root = root.child(
+                        div()
+                            .id(id)
+                            .absolute()
+                            .left(left)
+                            .top_0()
+                            .w(right - left)
+                            .h_full()
+                            .overflow_hidden()
+                            .child(
+                                self.content(theme, maximized, cx)
+                                    .absolute()
+                                    .top_0()
+                                    .left(-left)
+                                    .w(width),
+                            ),
+                    );
+                }
+                return root;
+            }
+            self.theme_changed = None;
+        }
+        root.child(self.content(dark, maximized, cx))
+    }
+}
+
 fn main() {
     gpui_platform::application().run(|cx: &mut App| {
         let bounds = Bounds::centered(None, size(px(1280.), px(720.)), cx);
         cx.open_window(
             WindowOptions {
                 titlebar: Some(TitlebarOptions {
-                    title: Some("MusicXPlus".into()),
+                    title: Some("MusicX+".into()),
                     appears_transparent: true,
                     ..Default::default()
                 }),
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 window_min_size: Some(size(px(420.), px(630.))),
-                window_background: WindowBackgroundAppearance::Blurred,
+                window_background: WindowBackgroundAppearance::MicaBackdrop,
                 ..Default::default()
             },
             |window, cx| {
                 cx.new(|cx| {
-                    cx.observe_window_appearance(window, |_, _, cx| cx.notify())
-                        .detach();
+                    cx.observe_window_appearance(window, |view: &mut Login, _, cx| {
+                        view.theme_changed = Some(Instant::now());
+                        cx.notify();
+                    })
+                    .detach();
                     Login {
+                        theme_changed: None,
                         colors: system_colors(cx),
                         code: Rc::new(
                             QrCode::with_error_correction_level(
