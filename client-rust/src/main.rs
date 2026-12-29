@@ -1,6 +1,9 @@
 #![windows_subsystem = "windows"]
 
+mod i18n;
 mod tray;
+
+use i18n::Language;
 
 gpui::actions!(musicx, [Quit]);
 
@@ -17,6 +20,7 @@ use windows::{
 };
 
 struct Login {
+    language: Language,
     theme_changed: Option<Instant>,
     colors: Option<UISettings>,
     code: Rc<QrCode>,
@@ -143,6 +147,7 @@ fn qr_tile(code: Rc<QrCode>) -> impl IntoElement {
 
 impl Login {
     fn content(&self, dark: bool, maximized: bool, cx: &mut Context<Self>) -> gpui::Div {
+        let text = self.language.strings();
         let shade = if dark {
             UIColorType::AccentLight2
         } else {
@@ -209,19 +214,14 @@ impl Login {
                             .text_size(px(22.))
                             .line_height(px(30.))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child("Вход ВКонтакте"),
+                            .child(text.title),
                     )
-                    .child(
-                        div()
-                            .mt(px(6.))
-                            .text_color(secondary)
-                            .child("Наведите камеру телефона на QR-код"),
-                    )
+                    .child(div().mt(px(6.)).text_color(secondary).child(text.scan))
                     .child(
                         link(if self.show_help {
-                            "Скрыть подсказку"
+                            text.hide_hint
                         } else {
-                            "Как войти по QR-коду"
+                            text.show_hint
                         })
                         .id("instructions")
                         .mt(px(6.))
@@ -236,27 +236,39 @@ impl Login {
                                 .mt(px(10.))
                                 .text_center()
                                 .text_color(secondary)
-                                .child("Это демонстрационный код. Вход в аккаунт пока недоступен."),
+                                .child(text.hint),
                         )
                     })
                     .child(
-                        button("Войти другим способом")
+                        button(text.other)
                             .id("other")
                             .mt(px(24.))
                             .on_click(|_, _, cx| cx.open_url("https://vk.com/")),
                     )
                     .child(
-                        button("Создать аккаунт")
+                        button(text.signup)
                             .id("signup")
                             .mt(px(10.))
                             .on_click(|_, _, cx| cx.open_url("https://vk.com/join")),
                     ),
             )
             .child(
-                link("Помощь")
-                    .id("help")
+                div()
+                    .flex()
+                    .gap(px(20.))
                     .mt(px(20.))
-                    .on_click(|_, _, cx| cx.open_url("https://vk.com/support")),
+                    .child(
+                        link(text.help)
+                            .id("help")
+                            .on_click(|_, _, cx| cx.open_url("https://vk.com/support")),
+                    )
+                    .child(link(text.switch_to).id("language").on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.language = this.language.other();
+                            let _ = this.language.save();
+                            cx.notify();
+                        },
+                    ))),
             )
             .child(
                 div()
@@ -268,7 +280,7 @@ impl Login {
                     .text_size(px(12.))
                     .line_height(px(16.))
                     .text_color(secondary)
-                    .child("Music X и MusicX+ не связаны с компанией VK и не одобрены ею."),
+                    .child(text.notice),
             )
     }
 }
@@ -377,6 +389,7 @@ fn main() {
                     })
                     .detach();
                     Login {
+                        language: Language::load(),
                         theme_changed: None,
                         colors: system_colors(cx),
                         code: Rc::new(
