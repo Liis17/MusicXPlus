@@ -2691,9 +2691,11 @@ dependencies = [
 name = "musicxplus"
 version = "0.1.0"
 dependencies = [
+ "async-channel",
  "gpui",
  "gpui_platform",
  "qrcode",
+ "windows 0.62.2",
 ]
 
 [[package]]

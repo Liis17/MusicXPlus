@@ -2,15 +2,93 @@
 
 use gpui::{
     App, Bounds, Context, FontWeight, TitlebarOptions, Window, WindowAppearance,
-    WindowBackgroundAppearance, WindowBounds, WindowOptions, canvas, div, fill, point, prelude::*,
-    px, rgb, rgba, size, svg,
+    WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowOptions, canvas, div, fill,
+    point, prelude::*, px, rgb, rgba, size, svg,
 };
 use qrcode::{Color, EcLevel, QrCode};
 use std::rc::Rc;
+use windows::{
+    Foundation::TypedEventHandler,
+    UI::ViewManagement::{UIColorType, UISettings},
+};
 
 struct Login {
+    colors: Option<UISettings>,
     code: Rc<QrCode>,
     show_help: bool,
+}
+
+fn system_colors(cx: &mut Context<Login>) -> Option<UISettings> {
+    let settings = UISettings::new().ok()?;
+    let (tx, rx) = async_channel::bounded(1);
+    // Windows delivers color changes off the UI thread.
+    let handler = TypedEventHandler::new(move |_, _| {
+        let _ = tx.try_send(());
+        Ok(())
+    });
+    if let Ok(token) = settings.ColorValuesChanged(&handler) {
+        let source = settings.clone();
+        cx.on_release(move |_, _| {
+            let _ = source.RemoveColorValuesChanged(token);
+        })
+        .detach();
+        cx.spawn(async move |view, cx| {
+            while rx.recv().await.is_ok() {
+                if view.update(cx, |_, cx| cx.notify()).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+    Some(settings)
+}
+
+fn titlebar(maximized: bool, dark: bool) -> impl IntoElement {
+    use WindowControlArea::{Close, Drag, Max, Min};
+    let control = |area, glyph: &'static str| {
+        div()
+            .w(px(46.))
+            .h_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .font_family("Segoe Fluent Icons")
+            .text_size(px(10.))
+            .window_control_area(area)
+            .hover(move |s| {
+                if area == Close {
+                    s.bg(rgb(0xc42b1c)).text_color(rgb(0xffffff))
+                } else {
+                    s.bg(rgba(if dark { 0xffffff16 } else { 0x00000010 }))
+                }
+            })
+            .child(glyph)
+    };
+    div()
+        .absolute()
+        .top_0()
+        .left_0()
+        .w_full()
+        .h(px(32.))
+        .flex()
+        .child(
+            div()
+                .flex_1()
+                .h_full()
+                .flex()
+                .items_center()
+                .pl(px(14.))
+                .text_size(px(12.))
+                .window_control_area(Drag)
+                .child("MusicXPlus"),
+        )
+        .child(control(Min, "\u{e921}"))
+        .child(control(
+            Max,
+            if maximized { "\u{e923}" } else { "\u{e922}" },
+        ))
+        .child(control(Close, "\u{e8bb}"))
 }
 
 fn qr_tile(code: Rc<QrCode>) -> impl IntoElement {
@@ -74,7 +152,17 @@ impl Render for Login {
             window.appearance(),
             WindowAppearance::Dark | WindowAppearance::VibrantDark
         );
-        let accent = rgb(if dark { 0x82ccff } else { 0x005fb8 });
+        let shade = if dark {
+            UIColorType::AccentLight2
+        } else {
+            UIColorType::AccentDark1
+        };
+        let accent = self
+            .colors
+            .as_ref()
+            .and_then(|settings| settings.GetColorValue(shade).ok())
+            .map(|c| rgb(u32::from_be_bytes([0, c.R, c.G, c.B])))
+            .unwrap_or_else(|| rgb(if dark { 0x82ccff } else { 0x005fb8 }));
         let secondary = rgb(if dark { 0xc7c7c7 } else { 0x565656 });
         let surface = rgba(if dark { 0xffffff0e } else { 0xffffffb0 });
         let link = |label: &'static str| {
@@ -111,6 +199,7 @@ impl Render for Login {
             .text_size(px(14.))
             .line_height(px(20.))
             .text_color(rgb(if dark { 0xffffff } else { 0x191919 }))
+            .child(titlebar(window.is_maximized(), dark))
             .child(
                 div()
                     .w(px(368.))
@@ -188,6 +277,7 @@ fn main() {
             WindowOptions {
                 titlebar: Some(TitlebarOptions {
                     title: Some("MusicXPlus".into()),
+                    appears_transparent: true,
                     ..Default::default()
                 }),
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -195,16 +285,21 @@ fn main() {
                 window_background: WindowBackgroundAppearance::Blurred,
                 ..Default::default()
             },
-            |_, cx| {
-                cx.new(|_| Login {
-                    code: Rc::new(
-                        QrCode::with_error_correction_level(
-                            b"MusicXPlus: VK ID demo (no sign-in)",
-                            EcLevel::H,
-                        )
-                        .unwrap(),
-                    ),
-                    show_help: false,
+            |window, cx| {
+                cx.new(|cx| {
+                    cx.observe_window_appearance(window, |_, _, cx| cx.notify())
+                        .detach();
+                    Login {
+                        colors: system_colors(cx),
+                        code: Rc::new(
+                            QrCode::with_error_correction_level(
+                                b"MusicXPlus: VK ID demo (no sign-in)",
+                                EcLevel::H,
+                            )
+                            .unwrap(),
+                        ),
+                        show_help: false,
+                    }
                 })
             },
         )
