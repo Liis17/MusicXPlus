@@ -34,7 +34,7 @@ struct Login {
 
 enum State {
     Ready,
-    BadPaste,
+    BadPaste(library::PasteError),
     Failed(library::Error),
     Qr(qr::Status),
     Preparing(Instant),
@@ -127,16 +127,20 @@ impl Login {
                     cx.notify();
                 });
             } else {
-                let token = item.and_then(|item| {
-                    item.into_entries().find_map(|entry| match entry {
-                        gpui::ClipboardEntry::String(value) => library::Token::parse(value.text()),
-                        _ => None,
+                let token = item
+                    .and_then(|item| {
+                        item.into_entries().find_map(|entry| match entry {
+                            gpui::ClipboardEntry::String(value) => {
+                                Some(library::Token::parse(value.text()))
+                            }
+                            _ => None,
+                        })
                     })
-                });
+                    .unwrap_or(Err(library::PasteError::Invalid));
                 let _ = view.update(cx, |this, cx| {
-                    this.token = token.map(std::sync::Arc::new);
-                    if this.token.is_none() {
-                        this.state = State::BadPaste;
+                    match token {
+                        Ok(token) => this.token = Some(std::sync::Arc::new(token)),
+                        Err(error) => this.state = State::BadPaste(error),
                     }
                     cx.notify();
                 });
@@ -159,7 +163,7 @@ impl Login {
                 this.state = match result {
                     Ok(library) => State::SignedIn(library),
                     Err(error) => {
-                        if error != library::Error::Unavailable {
+                        if !matches!(error, library::Error::Unavailable | library::Error::Timeout) {
                             this.token = None;
                         }
                         State::Failed(error)
@@ -236,10 +240,12 @@ impl Login {
         use library::Error;
         let message = match &self.state {
             State::Ready => text.intro,
-            State::BadPaste => text.bad_paste,
+            State::BadPaste(library::PasteError::Invalid) => text.bad_paste,
+            State::BadPaste(library::PasteError::TooShort) => text.short_token,
             State::Failed(Error::InvalidToken) => text.invalid,
             State::Failed(Error::Restricted | Error::Unsupported) => text.denied,
             State::Failed(Error::Unavailable) => text.network,
+            State::Failed(Error::Timeout) => text.timeout,
             State::Preparing(_) => text.media,
             State::Qr(status) => match status {
                 qr::Status::Ready => text.qr_hint,
@@ -255,6 +261,7 @@ impl Login {
                 Err(Error::InvalidToken) => text.invalid,
                 Err(Error::Unsupported) => text.unsupported,
                 Err(Error::Restricted) => text.restricted,
+                Err(Error::Timeout) => text.timeout,
                 Err(Error::Unavailable) => text.unavailable,
             },
         };

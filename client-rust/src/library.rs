@@ -29,25 +29,47 @@ pub enum Error {
     InvalidToken,
     Restricted,
     Unsupported,
+    Timeout,
     Unavailable,
 }
 
 pub struct Token(String);
 
+#[derive(Debug, PartialEq)]
+pub enum PasteError {
+    Invalid,
+    TooShort,
+}
+
 impl Token {
-    pub fn parse(value: &str) -> Option<Self> {
+    pub fn parse(value: &str) -> Result<Self, PasteError> {
         let value = value.trim();
+        if value.is_empty() || value.len() > 8192 {
+            return Err(PasteError::Invalid);
+        }
+        // Only join wrapped VK tokens, never arbitrary words or a second token.
+        let value = if value.starts_with("vk1.a.") {
+            let joined: String = value.lines().map(str::trim).collect();
+            if joined.matches("vk1.a.").count() != 1 {
+                return Err(PasteError::Invalid);
+            }
+            joined
+        } else {
+            value.to_owned()
+        };
         // Accept just the token, never a redirect URL, cookie or authorization header.
         let data = value.trim_end_matches('=');
         if data.is_empty()
-            || value.len() > 8192
             || !data
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b"-._~+/".contains(&b))
         {
-            return None;
+            return Err(PasteError::Invalid);
         }
-        Some(Self(value.to_owned()))
+        if data.len() < 20 {
+            return Err(PasteError::TooShort);
+        }
+        Ok(Self(value))
     }
 }
 
@@ -120,7 +142,13 @@ fn build_request(client: &Client, token: &Token, method: Method) -> Result<Reque
 fn request(client: &Client, token: &Token, method: Method) -> Result<serde_json::Value, Error> {
     let result = client
         .execute(build_request(client, token, method)?)
-        .map_err(|_| Error::Unavailable)?;
+        .map_err(|e| {
+            if e.is_timeout() {
+                Error::Timeout
+            } else {
+                Error::Unavailable
+            }
+        })?;
     if result.status() == reqwest::StatusCode::UNAUTHORIZED {
         return Err(Error::InvalidToken);
     }
@@ -221,27 +249,46 @@ mod tests {
     #[test]
     fn paste_only_accepts_a_single_token() {
         assert_eq!(
-            Token::parse("  demo.ABC-1_2\r\n").unwrap().0,
-            "demo.ABC-1_2"
+            Token::parse("  vk1.a.demo-1234\r\n  5678_9ABC\r\n")
+                .unwrap()
+                .0,
+            "vk1.a.demo-12345678_9ABC"
         );
         for value in [
             "",
             "   ",
             "a\nb",
             "Bearer abc",
+            "Bearer vk1.a.demo-12345678_9ABC",
+            "vk1.a.demo-12345678_9ABC\nvk1.a.demo-12345678_9ABC",
+            "vk1.a.demo-12345678_9ABC some extra words",
+            "some random text that is not a token",
             "access_token=abc",
             "cookie=abc",
             "https://example.org/#access_token=abc",
             "a&b",
         ] {
-            assert!(Token::parse(value).is_none());
+            assert!(Token::parse(value).is_err());
         }
+    }
+
+    #[test]
+    fn short_or_truncated_tokens_are_rejected_before_sign_in() {
+        assert_eq!(
+            Token::parse("vk1.a.short").err(),
+            Some(PasteError::TooShort)
+        );
+        assert_eq!(
+            Token::parse("1234567890123456789").err(),
+            Some(PasteError::TooShort)
+        );
+        assert!(Token::parse("12345678901234567890").is_ok());
     }
 
     #[test]
     fn token_is_only_in_the_form_body_for_vk_methods() {
         let client = Client::new();
-        let token = Token::parse("test+value=").unwrap();
+        let token = Token::parse("synthetic-token+value=").unwrap();
         for (method, path, params) in [
             (Method::Profile, "users.get", "fields=photo_200"),
             (Method::Tracks, "audio.get", "offset=0&count=100"),
@@ -256,7 +303,7 @@ mod tests {
             let body = req.body().unwrap().as_bytes().unwrap();
             assert_eq!(
                 body,
-                format!("access_token=test%2Bvalue%3D&v=5.268&{params}").as_bytes()
+                format!("access_token=synthetic-token%2Bvalue%3D&v=5.268&{params}").as_bytes()
             );
         }
     }
