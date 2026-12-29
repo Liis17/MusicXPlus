@@ -53,6 +53,7 @@ pub struct Desktop {
     prefs: Preferences,
     account: u64,
     save_error: bool,
+    pub session_save_error: bool,
 }
 
 fn path(file: &str) -> Option<PathBuf> {
@@ -379,40 +380,46 @@ impl Desktop {
             Page::Settings => s.app,
         };
         let music = self.nav.page == Page::Music;
-        let header =
-            div()
-                .flex()
-                .items_center()
-                .gap(px(12.))
-                .mb(px(18.))
+        let header = div()
+            .flex()
+            .items_center()
+            .gap(px(12.))
+            .mb(px(18.))
+            .child(
+                div()
+                    .flex_1()
+                    .text_size(px(if t.small { 22. } else { 28. }))
+                    .line_height(px(38.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(t.label(title)),
+            )
+            .when(music && lib.page_error.is_some(), |d| {
+                d.when(!t.narrow, |d| {
+                    let message = if lib.page_error == Some(crate::library::Error::InvalidToken) {
+                        s.invalid
+                    } else {
+                        s.page_error
+                    };
+                    d.child(div().text_color(t.muted).child(t.label(message)))
+                })
                 .child(
-                    div()
-                        .flex_1()
-                        .text_size(px(if t.small { 22. } else { 28. }))
-                        .line_height(px(38.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(t.label(title)),
-                )
-                .when(music && lib.page_error.is_some(), |d| {
-                    d.when(!t.narrow, |d| {
-                        d.child(div().text_color(t.muted).child(t.label(s.page_error)))
-                    })
-                    .child(t.button(s.retry).id("retry-page").on_click(cx.listener(
-                        |a, _, _, cx| {
+                    t.button(s.retry)
+                        .id("retry-page")
+                        .on_click(cx.listener(|a, _, _, cx| {
                             if matches!(&a.state, crate::State::SignedIn(lib) if lib.next.is_some())
                             {
                                 a.load_pages(cx);
                             } else {
                                 a.prepare(crate::library::Refresh::Full, cx);
                             }
-                        },
-                    )))
-                })
-                .when(music && lib.page_error.is_none(), |d| {
-                    d.child(t.button(s.refresh).id("refresh").gap(px(8.)).on_click(
-                        cx.listener(|a, _, _, cx| a.prepare(crate::library::Refresh::Full, cx)),
-                    ))
-                });
+                        })),
+                )
+            })
+            .when(music && lib.page_error.is_none(), |d| {
+                d.child(t.button(s.refresh).id("refresh").gap(px(8.)).on_click(
+                    cx.listener(|a, _, _, cx| a.prepare(crate::library::Refresh::Full, cx)),
+                ))
+            });
         let content = div()
             .flex_1()
             .min_w_0()
@@ -424,6 +431,13 @@ impl Desktop {
             .rounded_tl(px(10.))
             .bg(rgba(if t.dark { 0xffffff06 } else { 0xffffff55 }))
             .child(header)
+            .when(self.session_save_error, |d| {
+                d.child(
+                    div()
+                        .text_color(t.accent)
+                        .child(t.label(s.session_save_error)),
+                )
+            })
             .when(self.save_error, |d| {
                 d.child(div().text_color(t.accent).child(t.label(s.storage_error)))
             })

@@ -129,17 +129,15 @@ impl Profile {
 fn parse_profile(body: serde_json::Value) -> Result<Profile, Error> {
     let profiles: Vec<Profile> =
         serde_json::from_value(response(body)?).map_err(|_| Error::InvalidResponse)?;
-    let [profile]: [Profile; 1] = profiles.try_into().map_err(|_| Error::InvalidToken)?;
+    let [profile]: [Profile; 1] = profiles.try_into().map_err(|_| Error::InvalidResponse)?;
     if profile.id == 0 {
-        return Err(Error::InvalidToken);
+        return Err(Error::InvalidResponse);
     }
     Ok(profile)
 }
 
 pub fn prepare(
-    token: &str,
-    user_id: Option<u64>,
-    device_id: Option<&str>,
+    session: &crate::auth::Session,
     lang: &str,
     refresh: Refresh,
 ) -> Result<Library, Error> {
@@ -150,8 +148,19 @@ pub fn prepare(
         .redirect(Policy::none())
         .build()
         .map_err(|_| Error::Unavailable)?;
-    let call = |method| request(&client, token, device_id, lang, method);
-    let profile = parse_profile(call(Method::Profile(user_id))?)?;
+    let call = |method| {
+        request(
+            &client,
+            &session.access_token,
+            session.device_id.as_deref(),
+            lang,
+            method,
+        )
+    };
+    let profile = parse_profile(call(Method::Profile(session.user_id))?)?;
+    if session.user_id.is_some_and(|id| id != profile.id) {
+        return Err(Error::InvalidResponse);
+    }
     std::thread::scope(|scope| {
         let photo = scope.spawn(|| {
             profile
@@ -159,7 +168,8 @@ pub fn prepare(
                 .find_map(|url| public_image(&client, url, 160))
         });
         let (total, tracks) = collection(&profile, call);
-        if matches!(tracks, Err(Error::InvalidToken)) {
+        // A music-only rejection must not discard a successfully loaded profile.
+        if session.renewal.is_some() && matches!(tracks, Err(Error::InvalidToken)) {
             return Err(Error::InvalidToken);
         }
         let next = tracks
@@ -189,6 +199,7 @@ pub fn prepare(
     })
 }
 
+#[derive(Clone, Copy)]
 enum Method {
     Profile(Option<u64>),
     Tracks(u64, usize),
@@ -240,12 +251,17 @@ impl Library {
 
     pub fn next_request(
         &self,
-        session: crate::auth::Session,
         lang: &'static str,
-    ) -> Option<impl FnOnce() -> Result<Arc<Vec<Track>>, Error> + Send + 'static + use<>> {
+    ) -> Option<
+        impl Fn(&crate::auth::Session) -> Result<Arc<Vec<Track>>, Error>
+        + Clone
+        + Send
+        + 'static
+        + use<>,
+    > {
         let method = Method::Tracks(self.user_id, self.next?);
         let client = self.client.clone();
-        Some(move || {
+        Some(move |session: &crate::auth::Session| {
             parse_tracks(request(
                 &client,
                 &session.access_token,
@@ -623,7 +639,11 @@ mod tests {
         assert!(profile.photo_200.is_none());
         assert_eq!(
             parse_profile(json!({"response":[]})).err(),
-            Some(Error::InvalidToken)
+            Some(Error::InvalidResponse)
+        );
+        assert_eq!(
+            parse_profile(json!({"response":[{"id":0,"first_name":"","last_name":""}]})).err(),
+            Some(Error::InvalidResponse)
         );
         for code in [5, 1114, 1117] {
             let body = json!({"error":{"error_code":code}});

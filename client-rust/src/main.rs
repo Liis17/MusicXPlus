@@ -9,6 +9,7 @@ mod i18n;
 mod library;
 mod otp;
 mod qr;
+mod renewal;
 mod scramble;
 mod scroll;
 mod search;
@@ -64,6 +65,8 @@ enum State {
     Preparing(Instant),
     SignedIn(library::Library),
     Failed(library::Error),
+    SessionReadError,
+    SessionClearError,
 }
 
 fn system_colors(cx: &mut Context<Login>) -> Option<UISettings> {
@@ -140,6 +143,11 @@ fn titlebar(window: &Window, dark: bool, search: Option<gpui::AnyElement>) -> gp
 }
 
 impl Login {
+    fn remember(&mut self, session: &auth::Session) {
+        self.desktop.session_save_error = credentials::save(session).is_err();
+        self.session = Some(session.clone());
+    }
+
     fn restore(&mut self, cx: &mut Context<Self>) {
         self.task = Some(cx.spawn(async move |view, cx| {
             let saved = smol::unblock(credentials::load).await;
@@ -147,12 +155,16 @@ impl Login {
                 Ok(Some(mut session)) => {
                     if session.device_id.is_none() {
                         session.device_id = Some(format!("{:016x}", fastrand::u64(..)));
-                        let _ = credentials::save(&session);
+                        this.desktop.session_save_error = credentials::save(&session).is_err();
                     }
                     this.session = Some(session);
                     this.prepare(library::Refresh::Incremental, cx);
                 }
-                _ => this.start_qr(false, cx),
+                Ok(None) => this.start_qr(false, cx),
+                Err(_) => {
+                    this.state = State::SessionReadError;
+                    cx.notify();
+                }
             });
         }));
         cx.notify();
@@ -182,9 +194,6 @@ impl Login {
         let State::SignedIn(lib) = &mut self.state else {
             return;
         };
-        let Some(session) = self.session.clone() else {
-            return;
-        };
         if lib.next.is_none() {
             return;
         }
@@ -192,15 +201,22 @@ impl Login {
         self.pages = Some(cx.spawn(async move |view, cx| {
             loop {
                 smol::Timer::after(Duration::from_millis(450)).await;
-                let Ok(Some(fetch)) = view.update(cx, |this, _| {
+                let Ok(Some((session, fetch))) = view.update(cx, |this, _| {
                     let State::SignedIn(lib) = &this.state else {
                         return None;
                     };
-                    lib.next_request(session.clone(), this.language.code())
+                    Some((
+                        this.session.clone()?,
+                        lib.next_request(this.language.code())?,
+                    ))
                 }) else {
                     break;
                 };
-                let result = smol::unblock(fetch).await;
+                let result = renewal::execute(session, fetch, |updated| {
+                    view.update(cx, |this, _| this.remember(updated))
+                        .map_err(|_| library::Error::Unavailable)
+                })
+                .await;
                 let Ok(true) = view.update(cx, |this, cx| {
                     let State::SignedIn(lib) = &mut this.state else {
                         return false;
@@ -219,41 +235,29 @@ impl Login {
 
     fn prepare(&mut self, refresh: library::Refresh, cx: &mut Context<Self>) {
         self.pages = None;
-        let Some(session) = self.session.as_ref() else {
+        let Some(session) = self.session.clone() else {
             self.start_qr(false, cx);
             return;
         };
-        let token = session.access_token.clone();
-        let user_id = session.user_id;
-        let device_id = session.device_id.clone();
         let lang = self.language.code();
-        self.task = None;
         self.state = State::Preparing(Instant::now());
         self.task = Some(cx.spawn(async move |view, cx| {
-            let result = smol::unblock(move || {
-                library::prepare(&token, user_id, device_id.as_deref(), lang, refresh)
-            })
+            let result = renewal::execute(
+                session,
+                move |current| library::prepare(current, lang, refresh),
+                |updated| {
+                    view.update(cx, |this, _| this.remember(updated))
+                        .map_err(|_| library::Error::Unavailable)
+                },
+            )
             .await;
-            let retry_qr = view
-                .update(cx, |this, cx| {
-                    match result {
-                        Ok(library) => {
-                            this.signed_in(library, cx);
-                        }
-                        Err(library::Error::InvalidToken) => {
-                            this.session = None;
-                            let _ = credentials::clear();
-                            return true;
-                        }
-                        Err(error) => this.state = State::Failed(error),
-                    }
-                    cx.notify();
-                    false
-                })
-                .unwrap_or(false);
-            if retry_qr {
-                let _ = view.update(cx, |this, cx| this.start_qr(false, cx));
-            }
+            let _ = view.update(cx, |this, cx| {
+                match result {
+                    Ok(library) => this.signed_in(library, cx),
+                    Err(error) => this.state = State::Failed(error),
+                }
+                cx.notify();
+            });
         }));
         cx.notify();
     }
@@ -353,41 +357,9 @@ impl Login {
                         break;
                     }
                     Ok(auth::Poll::Confirmed(session)) => {
-                        let saved = session.clone();
-                        let Ok(lang) = view.update(cx, |this, cx| {
-                            this.session = Some(saved);
-                            this.state = State::Preparing(Instant::now());
-                            cx.notify();
-                            this.language.code()
-                        }) else {
-                            break;
-                        };
-                        let to_save = session.clone();
-                        let _ = smol::unblock(move || credentials::save(&to_save)).await;
-                        let token = session.access_token.clone();
-                        let user_id = session.user_id;
-                        let device_id = session.device_id.clone();
-                        let result = smol::unblock(move || {
-                            library::prepare(
-                                &token,
-                                user_id,
-                                device_id.as_deref(),
-                                lang,
-                                library::Refresh::Incremental,
-                            )
-                        })
-                        .await;
                         let _ = view.update(cx, |this, cx| {
-                            match result {
-                                Ok(library) => this.signed_in(library, cx),
-                                Err(library::Error::InvalidToken) => {
-                                    this.session = None;
-                                    let _ = credentials::clear();
-                                    this.state = State::Failed(library::Error::InvalidToken)
-                                }
-                                Err(error) => this.state = State::Failed(error),
-                            };
-                            cx.notify();
+                            this.remember(&session);
+                            this.prepare(library::Refresh::Incremental, cx);
                         });
                         break;
                     }
@@ -471,7 +443,12 @@ impl Login {
         self.pages = None;
         self.desktop.covers.clear(cx);
         self.desktop.reset();
-        let _ = credentials::clear();
+        self.desktop.session_save_error = false;
+        if credentials::clear().is_err() {
+            self.state = State::SessionClearError;
+            cx.notify();
+            return;
+        }
         self.start_qr(false, cx);
     }
 
@@ -566,6 +543,8 @@ impl Login {
             State::QrNotConfigured => text.qr_not_configured,
             State::Otp { error: true, .. } => text.code_error,
             State::Otp { .. } => text.code_hint,
+            State::SessionReadError => text.session_read_error,
+            State::SessionClearError => text.session_clear_error,
             State::Failed(Error::InvalidToken) => text.invalid,
             State::Failed(Error::Vk(3 | 7 | 15 | 201) | Error::Http(403)) => text.denied,
             State::Failed(Error::Vk(8)) => text.bad_request,
@@ -735,7 +714,29 @@ impl Login {
                 )
             }
             State::SignedIn(_) => unreachable!(),
-            State::Failed(_) => card
+            State::SessionClearError => card.child(
+                button(text.retry, true)
+                    .id("retry-clear")
+                    .mt(px(20.))
+                    .on_click(cx.listener(|this, _, _, cx| this.logout(cx))),
+            ),
+            State::SessionReadError | State::Failed(_) => card
+                .when(self.desktop.session_save_error, |card| {
+                    card.child(
+                        div()
+                            .mt(px(8.))
+                            .text_center()
+                            .child(animated(text.session_save_error)),
+                    )
+                })
+                .when(matches!(self.state, State::SessionReadError), |card| {
+                    card.child(
+                        button(text.retry, true)
+                            .id("retry-storage")
+                            .mt(px(20.))
+                            .on_click(cx.listener(|this, _, _, cx| this.restore(cx))),
+                    )
+                })
                 .when(self.session.is_some(), |card| {
                     card.child(button(text.retry, true).id("retry").mt(px(20.)).on_click(
                         cx.listener(|this, _, _, cx| this.prepare(library::Refresh::Full, cx)),
@@ -745,7 +746,7 @@ impl Login {
                     button(text.qr_login, false)
                         .id("qr-login")
                         .mt(px(10.))
-                        .on_click(cx.listener(|this, _, _, cx| this.logout(cx))),
+                        .on_click(cx.listener(|this, _, _, cx| this.start_qr(false, cx))),
                 ),
         };
         div()
