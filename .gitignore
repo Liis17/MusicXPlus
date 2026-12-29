@@ -357,4 +357,6 @@ MigrationBackup/
 
 # Fody - auto-generated XML schema
 FodyWeavers.xsd
-/.idea/.idea.MusicX/.idea
+/client-dotnet/.idea/.idea.MusicX/.idea
+/client-dotnet/pub/
+/client-dotnet/MusicX.Core/NLog.xsd

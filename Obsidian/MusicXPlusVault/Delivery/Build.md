@@ -4,16 +4,16 @@
 
 ## Локальная проверка
 
-`global.json` выбирает SDK .NET 10 с политикой `latestFeature`. Целевая платформа WPF в `MusicX/MusicX.csproj` — `net10.0-windows10.0.22621.0`. Учитывай локальный источник пакетов из `NuGet.config` и файл `MusicX/packages.lock.json`.
+`client-dotnet/global.json` выбирает SDK .NET 10 с политикой `latestFeature`. Целевая платформа WPF в `client-dotnet/MusicX/MusicX.csproj` — `net10.0-windows10.0.22621.0`. Учитывай локальный источник пакетов из `client-dotnet/NuGet.config` и файл `client-dotnet/MusicX/packages.lock.json`.
 
-Из корня на Windows выполни по порядку
+Из каталога `client-dotnet` на Windows выполни по порядку
 
 ```powershell
 dotnet restore MusicX/MusicX.csproj --locked-mode -r win-x64
 dotnet publish MusicX/MusicX.csproj --no-restore -o pub --sc
 ```
 
-`PsCompiler/Program.cs` ищет компилятор fxc и преобразует файлы шейдеров из .fx в .ps. Проект подключён к клиенту с `ReferenceOutputAssembly=false`.
+`client-dotnet/PsCompiler/Program.cs` ищет компилятор fxc и преобразует файлы шейдеров из .fx в .ps. Проект подключён к клиенту с `ReferenceOutputAssembly=false`.
 
 ## Ограничение форка
 

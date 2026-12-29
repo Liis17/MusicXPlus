@@ -6,19 +6,19 @@
 
 ## Проекты
 
-В `MusicX.sln` входят первые девять проектов. Сайт собирается отдельно.
+В `client-dotnet/MusicX.sln` входят первые девять проектов. Сайт собирается отдельно.
 
 | Проект | Стек и назначение | Зависимости внутри репозитория |
 |---|---|---|
-| `MusicX/MusicX.csproj` | WPF, .NET 10 для Windows. Окна, команды и плеер | MusicX.Core, FFMediaToolkit, IF.Lastfm.Core, PsCompiler при сборке |
-| `MusicX.Core/MusicX.Core.csproj` | .NET 10. Клиенты VK, Boom, сервера и Discord | MusicX.Shared, DiscordRPC |
-| `MusicX.Server/MusicX.Server.csproj` | ASP.NET Core 10. HTTP, Razor и SignalR | MusicX.Shared |
-| `MusicX.Shared/MusicX.Shared.csproj` | .NET 10. Модели треков и сессий, регистрация типов | SignalR.Protobuf |
-| `SignalR.Protobuf/SignalR.Protobuf.csproj` | .NET 10. Бинарный протокол SignalR | Используется через MusicX.Shared |
-| `DiscordRPC/DiscordRPC.csproj` | .NET Standard 2.0. Связь с клиентом Discord | Вызывается из MusicX.Core |
-| `FFMediaToolkit/FFMediaToolkit.csproj` | .NET Standard 2.0 и 2.1. Работа с FFmpeg | Используется источниками звука MusicX |
-| `IF.Lastfm.Core/IF.Lastfm.Core.csproj` | .NET 10. API Last.fm и скробблинг | Сервисы регистрирует MusicX |
-| `PsCompiler/PsCompiler.csproj` | Консольная утилита .NET 10 для шейдеров | Зависимость сборки MusicX |
+| `client-dotnet/MusicX/MusicX.csproj` | WPF, .NET 10 для Windows. Окна, команды и плеер | MusicX.Core, FFMediaToolkit, IF.Lastfm.Core, PsCompiler при сборке |
+| `client-dotnet/MusicX.Core/MusicX.Core.csproj` | .NET 10. Клиенты VK, Boom, сервера и Discord | MusicX.Shared, DiscordRPC |
+| `server-dotnet/MusicX.Server/MusicX.Server.csproj` | ASP.NET Core 10. HTTP, Razor и SignalR | MusicX.Shared |
+| `client-dotnet/MusicX.Shared/MusicX.Shared.csproj` | .NET 10. Модели треков и сессий, регистрация типов | SignalR.Protobuf |
+| `client-dotnet/SignalR.Protobuf/SignalR.Protobuf.csproj` | .NET 10. Бинарный протокол SignalR | Используется через MusicX.Shared |
+| `client-dotnet/DiscordRPC/DiscordRPC.csproj` | .NET Standard 2.0. Связь с клиентом Discord | Вызывается из MusicX.Core |
+| `client-dotnet/FFMediaToolkit/FFMediaToolkit.csproj` | .NET Standard 2.0 и 2.1. Работа с FFmpeg | Используется источниками звука MusicX |
+| `client-dotnet/IF.Lastfm.Core/IF.Lastfm.Core.csproj` | .NET 10. API Last.fm и скробблинг | Сервисы регистрирует MusicX |
+| `client-dotnet/PsCompiler/PsCompiler.csproj` | Консольная утилита .NET 10 для шейдеров | Зависимость сборки MusicX |
 | `MusicX.Site/musicx-site/package.json` | React 18, UIkit, react-scripts | Отдельный [[Delivery/Site|сайт]] |
 
 ## Как проходит действие пользователя
