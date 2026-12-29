@@ -13,6 +13,7 @@ use std::{
 };
 
 pub struct Library {
+    pub user_id: u64,
     pub name: String,
     pub avatar: Option<Arc<RenderImage>>,
     pub total: Option<u64>,
@@ -20,7 +21,18 @@ pub struct Library {
 }
 
 #[derive(Deserialize)]
+pub struct Album {
+    pub title: Option<String>,
+    pub id: Option<i64>,
+    pub owner_id: Option<i64>,
+}
+
+#[derive(Deserialize)]
 pub struct Track {
+    pub id: Option<i64>,
+    pub owner_id: Option<i64>,
+    pub duration: Option<u32>,
+    pub album: Option<Album>,
     pub title: String,
     pub artist: String,
 }
@@ -96,6 +108,7 @@ pub fn prepare(
             return Err(Error::InvalidToken);
         }
         Ok(Library {
+            user_id: profile.id,
             name: format!("{} {}", profile.first_name, profile.last_name)
                 .trim()
                 .to_owned(),

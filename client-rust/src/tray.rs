@@ -57,6 +57,8 @@ fn add(hwnd: HWND) -> windows::core::Result<()> {
     }
 }
 
+pub static CLOSE_TO_TRAY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
 unsafe extern "system" fn messages(
     hwnd: HWND,
     msg: u32,
@@ -68,7 +70,11 @@ unsafe extern "system" fn messages(
     // Only hide after Explorer accepts the icon, so the window stays reachable.
     unsafe {
         match msg {
-            WM_CLOSE if GetKeyState(VK_SHIFT.0 as i32) >= 0 && add(hwnd).is_ok() => {
+            WM_CLOSE
+                if CLOSE_TO_TRAY.load(std::sync::atomic::Ordering::Relaxed)
+                    && GetKeyState(VK_SHIFT.0 as i32) >= 0
+                    && add(hwnd).is_ok() =>
+            {
                 let _ = ShowWindow(hwnd, SW_HIDE);
                 return LRESULT(0);
             }

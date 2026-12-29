@@ -2,6 +2,7 @@
 
 mod auth;
 mod credentials;
+mod desktop;
 mod i18n;
 mod library;
 mod qr;
@@ -25,6 +26,7 @@ use windows::{
 };
 
 struct Login {
+    desktop: desktop::Desktop,
     language: Language,
     scramble: Option<scramble::Scramble>,
     theme_changed: Option<Instant>,
@@ -159,7 +161,10 @@ impl Login {
             let retry_qr = view
                 .update(cx, |this, cx| {
                     match result {
-                        Ok(library) => this.state = State::SignedIn(library),
+                        Ok(library) => {
+                            this.desktop.open(library.user_id);
+                            this.state = State::SignedIn(library);
+                        }
                         Err(library::Error::InvalidToken) => {
                             this.session = None;
                             let _ = credentials::clear();
@@ -293,7 +298,10 @@ impl Login {
                         .await;
                         let _ = view.update(cx, |this, cx| {
                             this.state = match result {
-                                Ok(library) => State::SignedIn(library),
+                                Ok(library) => {
+                                    this.desktop.open(library.user_id);
+                                    State::SignedIn(library)
+                                }
                                 Err(library::Error::InvalidToken) => {
                                     this.session = None;
                                     let _ = credentials::clear();
@@ -387,11 +395,16 @@ impl Login {
     fn logout(&mut self, cx: &mut Context<Self>) {
         self.task = None;
         self.session = None;
+        self.desktop.reset();
         let _ = credentials::clear();
         self.start_qr(false, cx);
     }
 
     fn key(&mut self, event: &gpui::KeyDownEvent, cx: &mut Context<Self>) {
+        if matches!(self.state, State::SignedIn(_)) {
+            self.desktop.key(event, cx);
+            return;
+        }
         let State::Otp {
             code,
             error,
@@ -430,6 +443,7 @@ impl Login {
         &self,
         dark: bool,
         maximized: bool,
+        width: gpui::Pixels,
         frame: Option<scramble::Frame>,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
@@ -520,6 +534,13 @@ impl Login {
             Some(Error::Http(status)) => Some(format!("{method} · HTTP {status}")),
             _ => None,
         };
+        if let State::SignedIn(library) = &self.state {
+            let theme = desktop::Theme::new(dark, accent, frame, width);
+            return self
+                .desktop
+                .render(library, theme, self.language, message, detail, cx)
+                .child(titlebar(maximized, dark));
+        }
         let progress = |started: Instant| {
             let phase = (started.elapsed().as_secs_f32() / 1.4).fract();
             let left = 388. * phase * phase * (3. - 2. * phase) - 88.;
@@ -552,31 +573,12 @@ impl Login {
             .border_1()
             .border_color(rgba(0x00000015))
             .bg(surface)
-            .child(match &self.state {
-                State::SignedIn(library) => match &library.avatar {
-                    Some(photo) => gpui::img(photo.clone())
-                        .size(px(80.))
-                        .rounded_full()
-                        .into_any_element(),
-                    None => div()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .size(px(80.))
-                        .rounded_full()
-                        .bg(surface)
-                        .font_family("Segoe Fluent Icons")
-                        .text_size(px(32.))
-                        .text_color(accent)
-                        .child("\u{e77b}")
-                        .into_any_element(),
-                },
-                _ => svg()
+            .child(
+                svg()
                     .data(include_bytes!("vk.svg"))
                     .size(px(64.))
-                    .text_color(rgb(0x0077ff))
-                    .into_any_element(),
-            })
+                    .text_color(rgb(0x0077ff)),
+            )
             .child(
                 div()
                     .mt(px(20.))
@@ -587,11 +589,6 @@ impl Login {
                     .child(match &self.state {
                         State::Preparing(_) | State::LoadingQr(_) => animated(text.preparing),
                         State::Otp { .. } => animated(text.code_title),
-                        State::SignedIn(library) => div()
-                            .max_w(px(300.))
-                            .truncate()
-                            .child(library.name.clone())
-                            .into_any_element(),
                         _ => animated(text.title),
                     }),
             )
@@ -689,67 +686,7 @@ impl Login {
                         .on_click(cx.listener(|this, _, _, cx| this.cancel(cx))),
                 )
             }
-            State::SignedIn(library) => card
-                .when_some(total.filter(|n| *n > 0), |card, total| {
-                    card.child(
-                        div()
-                            .mt(px(8.))
-                            .flex()
-                            .gap(px(8.))
-                            .child(animated(text.tracks))
-                            .child(total.to_string()),
-                    )
-                })
-                .when_some(
-                    library
-                        .tracks
-                        .as_ref()
-                        .ok()
-                        .filter(|tracks| !tracks.is_empty()),
-                    |card, tracks| {
-                        let tracks = tracks.clone();
-                        card.child(
-                            gpui::uniform_list("tracks", tracks.len(), move |range, _, _| {
-                                range
-                                    .map(|index| {
-                                        let track = &tracks[index];
-                                        div()
-                                            .h(px(48.))
-                                            .px(px(10.))
-                                            .flex()
-                                            .flex_col()
-                                            .justify_center()
-                                            .child(div().truncate().child(track.title.clone()))
-                                            .child(
-                                                div()
-                                                    .truncate()
-                                                    .text_color(secondary)
-                                                    .text_size(px(12.))
-                                                    .child(track.artist.clone()),
-                                            )
-                                    })
-                                    .collect()
-                            })
-                            .w_full()
-                            .mt(px(12.))
-                            .h(px(144.))
-                            .rounded(px(6.))
-                            .bg(surface),
-                        )
-                    },
-                )
-                .child(
-                    button(text.refresh, true)
-                        .id("refresh")
-                        .mt(px(14.))
-                        .on_click(cx.listener(|this, _, _, cx| this.prepare(cx))),
-                )
-                .child(
-                    button(text.logout, false)
-                        .id("logout")
-                        .mt(px(8.))
-                        .on_click(cx.listener(|this, _, _, cx| this.logout(cx))),
-                ),
+            State::SignedIn(_) => unreachable!(),
             State::Failed(_) => card
                 .when(self.session.is_some(), |card| {
                     card.child(
@@ -795,9 +732,7 @@ impl Login {
                     )
                     .child(link(text.switch_to).id("language").on_click(cx.listener(
                         |this, _, _, cx| {
-                            this.language = this.language.other();
-                            let _ = this.language.save();
-                            this.scramble = Some(scramble::Scramble::new());
+                            this.switch_language();
                             cx.notify();
                         },
                     ))),
@@ -890,7 +825,7 @@ impl Render for Login {
                             .h_full()
                             .overflow_hidden()
                             .child(
-                                self.content(theme, maximized, frame, cx)
+                                self.content(theme, maximized, width, frame, cx)
                                     .absolute()
                                     .top_0()
                                     .left(-left)
@@ -902,7 +837,7 @@ impl Render for Login {
             }
             self.theme_changed = None;
         }
-        root.child(self.content(dark, maximized, frame, cx))
+        root.child(self.content(dark, maximized, window.viewport_size().width, frame, cx))
     }
 }
 
@@ -930,13 +865,14 @@ fn main() {
                 tray::install(window);
                 let view = cx.new(|cx| {
                     cx.observe_window_appearance(window, |view: &mut Login, _, cx| {
-                        view.theme_changed = Some(Instant::now());
+                        view.theme_changed = view.desktop.animations().then(Instant::now);
                         cx.notify();
                     })
                     .detach();
                     let focus = cx.focus_handle();
                     window.focus(&focus, cx);
                     Login {
+                        desktop: desktop::Desktop::load(),
                         language: Language::load(),
                         scramble: None,
                         theme_changed: None,
