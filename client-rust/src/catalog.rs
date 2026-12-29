@@ -49,14 +49,28 @@ pub(super) struct Catalog {
     pub selection: Feed<Track>,
     pub source: TrackSource,
     pub based_on: String,
+    // A playing list may still have pages in flight after its view was closed.
+    pub playing: Option<(TrackSource, Feed<Track>)>,
 }
 
 impl Catalog {
-    pub fn close_selection(&mut self) {
-        // Dropping the task cancels updates from the previously opened collection.
-        self.selection = Feed::default();
-        self.source = TrackSource::Library;
+    pub fn close_selection(&mut self, queue: &crate::queue::Queue) {
+        let old = std::mem::take(&mut self.selection);
+        let source = std::mem::take(&mut self.source);
+        if old.loading() && queue.follows(&source) {
+            self.playing = Some((source, old));
+        }
         self.based_on.clear();
+    }
+
+    fn feed_for(&mut self, source: &TrackSource) -> Option<&mut Feed<Track>> {
+        if *source == self.source {
+            return Some(&mut self.selection);
+        }
+        self.playing
+            .as_mut()
+            .filter(|(id, _)| id == source)
+            .map(|(_, feed)| feed)
     }
 }
 
@@ -73,7 +87,7 @@ impl Desktop {
         &'a self,
         lib: &'a Library,
     ) -> Option<(&'a Arc<Vec<Track>>, TrackSource)> {
-        if self.nav.page == Page::Queue {
+        if self.nav.page == Page::Queue && self.player.queue.current().is_some() {
             return Some((&self.player.queue.tracks, self.player.queue.source.clone()));
         }
         if self.remote_tracks() {
@@ -118,28 +132,35 @@ impl Login {
     }
 
     pub(super) fn fetch_playlists(&mut self, cx: &mut Context<Self>) {
-        self.load_feed(|c| &mut c.playlists, library::playlist_page, |_| {}, cx);
+        self.load_feed(
+            |c| Some(&mut c.playlists),
+            library::playlist_page,
+            |_, _| {},
+            cx,
+        );
     }
 
     pub(super) fn fetch_selection(&mut self, cx: &mut Context<Self>) {
-        let source = self.desktop.catalog.source.clone();
+        let catalog = &mut self.desktop.catalog;
+        if let Some((_, feed)) = catalog.playing.take_if(|(key, _)| *key == catalog.source) {
+            catalog.selection = feed;
+        }
+        let source = catalog.source.clone();
+        let target = source.clone();
+        let origin = source.clone();
         self.load_feed(
-            |c| &mut c.selection,
+            move |c| c.feed_for(&target),
             move |client, session, lang, user, offset| {
                 library::track_page(client, session, lang, user, &source, offset)
             },
-            |desktop| {
-                desktop
-                    .player
-                    .extend_queue(&desktop.catalog.source, &desktop.catalog.selection.items)
-            },
+            move |player, items| player.extend_queue(&origin, items),
             cx,
         );
     }
 
     fn load_feed<T: Clone + Send + Sync + 'static>(
         &mut self,
-        feed: fn(&mut Catalog) -> &mut Feed<T>,
+        feed: impl Fn(&mut Catalog) -> Option<&mut Feed<T>> + 'static,
         fetch: impl Fn(
             &reqwest::blocking::Client,
             &Session,
@@ -150,13 +171,15 @@ impl Login {
         + Clone
         + Send
         + 'static,
-        updated: fn(&mut Desktop),
+        updated: impl Fn(&mut crate::player::Player, &Arc<Vec<T>>) + 'static,
         cx: &mut Context<Self>,
     ) {
         let State::SignedIn(lib) = &self.state else {
             return;
         };
-        let target = feed(&mut self.desktop.catalog);
+        let Some(target) = feed(&mut self.desktop.catalog) else {
+            return;
+        };
         if target.next.is_none() || target.loading() {
             return;
         }
@@ -165,7 +188,7 @@ impl Login {
         target.task = Some(cx.spawn(async move |view, cx| {
             loop {
                 let Ok(Some((session, offset))) = view.update(cx, |this, cx| {
-                    let target = feed(&mut this.desktop.catalog);
+                    let target = feed(&mut this.desktop.catalog)?;
                     let Some(session) = this.session.current() else {
                         target.error = Some(Error::InvalidToken);
                         target.task = None;
@@ -187,12 +210,14 @@ impl Login {
                 )
                 .await;
                 let Ok(true) = view.update(cx, |this, cx| {
-                    let target = feed(&mut this.desktop.catalog);
+                    let Some(target) = feed(&mut this.desktop.catalog) else {
+                        return false;
+                    };
                     let more = target.append(result);
                     if !more {
                         target.task = None;
                     }
-                    updated(&mut this.desktop);
+                    updated(&mut this.desktop.player, &target.items);
                     cx.notify();
                     more
                 }) else {
@@ -220,6 +245,34 @@ mod tests {
         assert_eq!(*snapshot, [3, 2]);
         assert_eq!(*feed.items, [3, 2, 1]);
         assert_eq!(feed.error, None);
+    }
+
+    #[test]
+    fn a_pending_page_follows_its_playing_queue_after_navigation() {
+        let mut d = Desktop::default();
+        let source = TrackSource::Similar(-1, 7);
+        let track: Track = serde_json::from_str(r#"{"artist":"A","title":"One"}"#).unwrap();
+        d.catalog.source = source.clone();
+        d.catalog
+            .selection
+            .append(Ok((vec![track.clone()], Some(1))));
+        d.catalog.selection.task = Some(gpui::Task::ready(()));
+        d.player.queue.start(
+            d.catalog.selection.items.clone(),
+            source.clone(),
+            vec![0],
+            0,
+            true,
+        );
+        d.navigate(Page::Profile);
+        d.catalog.source = TrackSource::Similar(-1, 8);
+        let feed = d.catalog.feed_for(&source).unwrap();
+        feed.append(Ok((vec![track], None)));
+        d.player.extend_queue(&source, &feed.items);
+        assert_eq!(d.player.queue.order, [0, 1]);
+        assert!(d.catalog.selection.items.is_empty());
+        d.reset();
+        assert!(d.catalog.feed_for(&source).is_none());
     }
 
     #[test]

@@ -205,6 +205,7 @@ impl Login {
             .player
             .queue
             .start(tracks.clone(), source, indices, cursor, all);
+        self.desktop.catalog.playing = None;
         self.play_current(cx);
     }
 }

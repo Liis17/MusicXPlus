@@ -18,7 +18,9 @@ impl Login {
         n.end_drag();
         n.before_group = Some((mem::take(&mut n.search), mem::take(&mut n.scroll)));
         n.group = Some(group);
-        self.desktop.catalog.close_selection();
+        self.desktop
+            .catalog
+            .close_selection(&self.desktop.player.queue);
         if source != TrackSource::Library {
             self.desktop.catalog.source = source;
             self.fetch_selection(cx);

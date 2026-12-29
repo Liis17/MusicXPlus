@@ -173,7 +173,7 @@ impl Desktop {
         } else if let Some(saved) = self.before_queue.take().filter(|n| n.page == page) {
             self.nav = saved;
         } else {
-            self.catalog.close_selection();
+            self.catalog.close_selection(&self.player.queue);
             self.nav = next;
         }
         self.nav.page_entry.begin(1., 0., animate);
@@ -222,7 +222,7 @@ impl Desktop {
             self.nav.scroll = scroll;
         }
         self.nav.group = None;
-        self.catalog.close_selection();
+        self.catalog.close_selection(&self.player.queue);
     }
 
     fn toggle_sidebar(&mut self) {

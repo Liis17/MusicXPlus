@@ -71,8 +71,12 @@ impl Queue {
         }
     }
 
+    pub fn follows(&self, source: &TrackSource) -> bool {
+        self.follow_pages && source == &self.source
+    }
+
     pub fn extend(&mut self, source: &TrackSource, tracks: &Arc<Vec<Track>>) {
-        if !self.follow_pages || source != &self.source || tracks.len() <= self.tracks.len() {
+        if !self.follows(source) || tracks.len() <= self.tracks.len() {
             return;
         }
         self.order.extend(self.tracks.len()..tracks.len());
