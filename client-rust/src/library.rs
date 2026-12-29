@@ -40,9 +40,15 @@ struct Profile {
     id: u64,
     first_name: String,
     last_name: String,
+    counters: Option<Counters>,
     photo_200: Option<String>,
     photo_max_orig: Option<String>,
     photo_100: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Counters {
+    audios: Option<u64>,
 }
 
 impl Profile {
@@ -80,7 +86,7 @@ pub fn prepare(token: &str, user_id: Option<u64>, lang: &str) -> Result<Library,
     let profile = parse_profile(call(Method::Profile(user_id))?)?;
     std::thread::scope(|scope| {
         let photo = scope.spawn(|| profile.photos().find_map(|url| avatar(&client, url)));
-        let (total, tracks) = collection(profile.id, call);
+        let (total, tracks) = collection(&profile, call);
         if matches!(tracks, Err(Error::InvalidToken)) {
             return Err(Error::InvalidToken);
         }
@@ -97,32 +103,28 @@ pub fn prepare(token: &str, user_id: Option<u64>, lang: &str) -> Result<Library,
 
 enum Method {
     Profile(Option<u64>),
-    Count(u64),
     Tracks(u64),
 }
 
 fn collection(
-    owner: u64,
+    profile: &Profile,
     call: impl Fn(Method) -> Result<serde_json::Value, Error>,
 ) -> (Option<u64>, Result<Arc<[Track]>, Error>) {
-    // A failed count must not hide a readable list, or vice versa.
-    let total = match call(Method::Count(owner)).and_then(response) {
-        Ok(value) => value.as_u64(),
-        Err(Error::InvalidToken) => return (None, Err(Error::InvalidToken)),
-        Err(_) => None,
-    };
+    let mut total = profile.counters.as_ref().and_then(|c| c.audios);
     if total == Some(0) {
         return (total, Ok(Arc::from([])));
     }
-    let tracks = call(Method::Tracks(owner))
-        .and_then(parse_tracks)
-        .and_then(|list| {
-            if total.is_some() && list.is_empty() {
-                Err(Error::InvalidResponse)
-            } else {
-                Ok(list)
-            }
-        });
+    let tracks = call(Method::Tracks(profile.id)).and_then(|body| {
+        let page_count = body
+            .pointer("/response/count")
+            .and_then(serde_json::Value::as_u64);
+        let list = parse_tracks(body)?;
+        total = total.or(page_count);
+        if total.is_some_and(|n| n > 0) && list.is_empty() {
+            return Err(Error::InvalidResponse);
+        }
+        Ok(list)
+    });
     (total, tracks)
 }
 
@@ -142,12 +144,11 @@ fn build_request(
             if let Some(user_id) = user_id {
                 params.push(("user_ids", user_id.to_string()));
             }
-            params.push(("fields", "photo_200,photo_max_orig,photo_100".to_owned()));
+            params.push((
+                "fields",
+                "photo_200,photo_max_orig,photo_100,counters".to_owned(),
+            ));
             "https://api.vk.ru/method/users.get"
-        }
-        Method::Count(owner) => {
-            params.push(("owner_id", owner.to_string()));
-            "https://api.vk.ru/method/audio.getCount"
         }
         Method::Tracks(owner) => {
             params.push(("owner_id", owner.to_string()));
@@ -279,18 +280,26 @@ mod tests {
         assert_eq!(malformed, Some(Error::InvalidResponse));
     }
 
+    fn profile_with_count(count: Option<u64>) -> Profile {
+        parse_profile(json!({"response":[{
+            "id":42, "first_name":"A", "last_name":"B", "counters":{"audios":count}
+        }]}))
+        .unwrap()
+    }
+
     #[test]
-    fn count_is_independent_of_track_access() {
-        let (total, tracks) = collection(42, |method| match method {
-            Method::Count(42) => Ok(json!({"response": 27})),
+    fn profile_count_survives_an_unavailable_track_list() {
+        let (total, tracks) = collection(&profile_with_count(Some(1256)), |method| match method {
             Method::Tracks(42) => Ok(json!({"error":{"error_code":8}})),
             _ => panic!("wrong method or owner"),
         });
-        assert_eq!(total, Some(27));
+        assert_eq!(total, Some(1256));
         assert_eq!(tracks.err(), Some(Error::Vk(8)));
+    }
 
-        let (total, tracks) = collection(42, |method| match method {
-            Method::Count(42) => Err(Error::Http(503)),
+    #[test]
+    fn a_single_item_does_not_imply_a_total_of_one() {
+        let (total, tracks) = collection(&profile_with_count(None), |method| match method {
             Method::Tracks(42) => Ok(json!({"response":{"items":[{"artist":"A","title":"B"}]}})),
             _ => panic!("wrong method or owner"),
         });
@@ -306,8 +315,7 @@ mod tests {
              "album":null,"main_artists":[{"name":"Группа"}]},
             {"id":2,"owner_id":42,"artist":"B","title":"Two","subtitle":null}
         ]}}"#;
-        let (total, tracks) = collection(42, |method| match method {
-            Method::Count(42) => Ok(json!({"response":251})),
+        let (total, tracks) = collection(&profile_with_count(None), |method| match method {
             Method::Tracks(42) => Ok(serde_json::from_reader(body.as_bytes()).unwrap()),
             _ => unreachable!(),
         });
@@ -320,18 +328,14 @@ mod tests {
 
     #[test]
     fn empty_library_needs_no_list_request() {
-        let (total, tracks) = collection(42, |method| {
-            assert!(matches!(method, Method::Count(42)));
-            Ok(json!({"response": 0}))
-        });
+        let (total, tracks) = collection(&profile_with_count(Some(0)), |_| unreachable!());
         assert_eq!(total, Some(0));
         assert!(tracks.unwrap().is_empty());
     }
 
     #[test]
     fn nonempty_count_and_missing_items_do_not_report_an_empty_library() {
-        let (total, tracks) = collection(42, |method| match method {
-            Method::Count(_) => Ok(json!({"response": 1})),
+        let (total, tracks) = collection(&profile_with_count(Some(1)), |method| match method {
             Method::Tracks(_) => Ok(json!({"response":{"items":[]}})),
             _ => unreachable!(),
         });
@@ -360,9 +364,8 @@ mod tests {
             (
                 Method::Profile(Some(42)),
                 "users.get",
-                "user_ids=42&fields=photo_200%2Cphoto_max_orig%2Cphoto_100",
+                "user_ids=42&fields=photo_200%2Cphoto_max_orig%2Cphoto_100%2Ccounters",
             ),
-            (Method::Count(42), "audio.getCount", "owner_id=42"),
             (
                 Method::Tracks(42),
                 "audio.get",
