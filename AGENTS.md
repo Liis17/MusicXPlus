@@ -50,15 +50,15 @@ Vault: `Obsidian/MusicXPlusVault/`
 
 | Действие | Команда |
 |---|---|
-| Восстановление клиента на Windows | `dotnet restore MusicX/MusicX.csproj --locked-mode -r win-x64` |
-| Локальная сборка клиента после восстановления | `dotnet publish MusicX/MusicX.csproj --no-restore -o pub --sc` |
-| Сборка сервера | `dotnet build MusicX.Server/MusicX.Server.csproj` |
+| Восстановление клиента на Windows из `client-dotnet` | `dotnet restore MusicX/MusicX.csproj --locked-mode -r win-x64` |
+| Локальная сборка клиента после восстановления из `client-dotnet` | `dotnet publish MusicX/MusicX.csproj --no-restore -o pub --sc` |
+| Сборка сервера из `server-dotnet` | `dotnet build MusicX.Server/MusicX.Server.csproj` |
 | Сайт из `MusicX.Site/musicx-site` | `npm start`, `npm run build` |
 | Тесты сайта и один файл | `npm test -- --watchAll=false`, `npm test -- --watchAll=false src/App.test.js` |
 
-- Для клиента учитывай `global.json`, Windows SDK 22621, локальный источник `NuGet.config` и регистрации в `MusicX/Views/StartingWindow.xaml.cs`. При правках плеера проверяй очередь, восстановление и слушателей событий.
+- Для клиента учитывай `client-dotnet/global.json`, Windows SDK 22621, локальный источник `client-dotnet/NuGet.config` и регистрации в `client-dotnet/MusicX/Views/StartingWindow.xaml.cs`. При правках плеера проверяй очередь, восстановление и слушателей событий.
 - Для изменений MusicX.Shared сверяй клиент MusicX.Core и MusicX.Server, идентификаторы типов Protobuf и события SignalR. Проверяй отдельно владельца и слушателя.
-- Не публикуй токены из клиентской конфигурации, ключи JWT и строки подключения из `MusicX.Server/appsettings.json` или секреты CI. Команда `docker compose down -v` удаляет тома, включая данные InfluxDB.
+- Не публикуй токены из клиентской конфигурации, ключи JWT и строки подключения из `server-dotnet/MusicX.Server/appsettings.json` или секреты CI. Команда `docker compose down -v` удаляет тома, включая данные InfluxDB.
 - `.github/workflows/dotnet.yml` настроен на `master` и `develop`, без `dev`. Шаги публикации Velopack указывают на оригинал. Не запускай публикацию с этим адресом.
 <!-- verification:end -->
 

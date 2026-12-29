@@ -6,22 +6,38 @@
 
 ## Проекты
 
-В `MusicX.sln` входят первые девять проектов. Сайт собирается отдельно.
+В `client-dotnet/MusicX.sln` входят восемь проектов из `client-dotnet/` и сервер из `server-dotnet/`. Сервер ссылается на `client-dotnet/MusicX.Shared`, а через него использует `client-dotnet/SignalR.Protobuf`. Для [[Delivery/Build|сборки сервера]] нужны оба каталога. Сайт в `MusicX.Site/` собирается отдельно.
 
 | Проект | Стек и назначение | Зависимости внутри репозитория |
 |---|---|---|
-| `MusicX/MusicX.csproj` | WPF, .NET 10 для Windows. Окна, команды и плеер | MusicX.Core, FFMediaToolkit, IF.Lastfm.Core, PsCompiler при сборке |
-| `MusicX.Core/MusicX.Core.csproj` | .NET 10. Клиенты VK, Boom, сервера и Discord | MusicX.Shared, DiscordRPC |
-| `MusicX.Server/MusicX.Server.csproj` | ASP.NET Core 10. HTTP, Razor и SignalR | MusicX.Shared |
-| `MusicX.Shared/MusicX.Shared.csproj` | .NET 10. Модели треков и сессий, регистрация типов | SignalR.Protobuf |
-| `SignalR.Protobuf/SignalR.Protobuf.csproj` | .NET 10. Бинарный протокол SignalR | Используется через MusicX.Shared |
-| `DiscordRPC/DiscordRPC.csproj` | .NET Standard 2.0. Связь с клиентом Discord | Вызывается из MusicX.Core |
-| `FFMediaToolkit/FFMediaToolkit.csproj` | .NET Standard 2.0 и 2.1. Работа с FFmpeg | Используется источниками звука MusicX |
-| `IF.Lastfm.Core/IF.Lastfm.Core.csproj` | .NET 10. API Last.fm и скробблинг | Сервисы регистрирует MusicX |
-| `PsCompiler/PsCompiler.csproj` | Консольная утилита .NET 10 для шейдеров | Зависимость сборки MusicX |
+| `client-dotnet/MusicX/MusicX.csproj` | WPF, .NET 10 для Windows. Окна, команды и плеер | MusicX.Core, FFMediaToolkit, IF.Lastfm.Core, PsCompiler при сборке |
+| `client-dotnet/MusicX.Core/MusicX.Core.csproj` | .NET 10. Клиенты VK, Boom, сервера и Discord | MusicX.Shared, DiscordRPC |
+| `server-dotnet/MusicX.Server/MusicX.Server.csproj` | ASP.NET Core 10. HTTP, Razor и SignalR | MusicX.Shared |
+| `client-dotnet/MusicX.Shared/MusicX.Shared.csproj` | .NET 10. Модели треков и сессий, регистрация типов | SignalR.Protobuf |
+| `client-dotnet/SignalR.Protobuf/SignalR.Protobuf.csproj` | .NET 10. Бинарный протокол SignalR | Используется через MusicX.Shared |
+| `client-dotnet/DiscordRPC/DiscordRPC.csproj` | .NET Standard 2.0. Связь с клиентом Discord | Вызывается из MusicX.Core |
+| `client-dotnet/FFMediaToolkit/FFMediaToolkit.csproj` | .NET Standard 2.0 и 2.1. Работа с FFmpeg | Используется источниками звука MusicX |
+| `client-dotnet/IF.Lastfm.Core/IF.Lastfm.Core.csproj` | .NET 10. API Last.fm и скробблинг | Сервисы регистрирует MusicX |
+| `client-dotnet/PsCompiler/PsCompiler.csproj` | Консольная утилита .NET 10 для шейдеров | Зависимость сборки MusicX |
 | `MusicX.Site/musicx-site/package.json` | React 18, UIkit, react-scripts | Отдельный [[Delivery/Site|сайт]] |
 
-## Как проходит действие пользователя
+## Клиент на Rust
+
+В `client-rust/` находится отдельное приложение на Rust и GPUI. Для запуска из этого каталога выполни `cargo run --locked`. В Windows `client-rust/.cargo/run.ps1` копирует результат сборки Cargo в `MusicX+.exe` и запускает его. Сборка не зависит от решения .NET.
+
+`client-rust/src/main.rs` открывает окно входа по токену размером 1280×720 по центру рабочей области основного экрана. В Windows 11 окно и заголовок используют общий фон Mica. Системное имя окна — `MusicX+`. В заголовке видны только кнопки управления. За них и за перетаскивание отвечает `WindowControlArea`.
+
+При смене темы Windows новая палитра проходит по окну слева направо за 550 мс. Цветная полоса за содержимым окна наиболее насыщена в центре волны и плавно исчезает по краям. `UISettings` задаёт оттенок системного акцента для ссылок.
+
+Крестик скрывает окно в системном трее. Щелчок по значку возвращает окно. Для полного выхода нажми Shift при щелчке по крестику или Ctrl+Q в активном окне. За работу с треем отвечает `client-rust/src/tray.rs`. Значок приложения и трея встроен из `client-rust/musicx.ico`, копии `client-dotnet/MusicX/StoreLogo.scale-400.ico`.
+
+Строки интерфейса собраны в `client-rust/src/i18n.rs`. Для каждого поля `Strings` заполняй оба словаря, `RU` и `EN`. По умолчанию используется русский язык. Переключатель рядом с «Помощью» сохраняет код `ru` или `en` в `%LOCALAPPDATA%\MusicXPlus\language.txt`.
+
+При смене языка `client-rust/src/scramble.rs` на 400 мс подменяет буквы перевода случайными пиксельными знаками. Каждая буква проявляется в своё время. Повторный выбор запускает переход заново для последнего выбранного языка.
+
+При [[Desktop/Startup#Вход по токену в Rust|входе по токену]] модуль `client-rust/src/library.rs` запрашивает профиль и список треков напрямую у VK. [[Desktop/Startup#Проверка QR в Rust|Проверка QR-кода]] работает локально. Приложение не обращается к VK ID или диспетчеру учётных данных Windows.
+
+## Как проходит действие пользователя в WPF
 
 1. [[Desktop/Startup|Клиент]] собирает контейнер зависимостей и открывает выбор аккаунта либо главное окно.
 2. [[Desktop/Playback|Плеер]] получает плейлист, формирует очередь и открывает источник трека. На смену трека реагируют [[Desktop/Integrations|интеграции]].

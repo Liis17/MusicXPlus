@@ -1,0 +1,2 @@
+[target.'cfg(windows)']
+runner = ["powershell.exe", "-NoProfile", "-File", ".cargo/run.ps1"]

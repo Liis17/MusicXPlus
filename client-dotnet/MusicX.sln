@@ -12,7 +12,7 @@ Project("{2150E333-8FDC-42A3-9474-1A3956D46DE8}") = "Solution Items", "Solution 
 		.editorconfig = .editorconfig
 	EndProjectSection
 EndProject
-Project("{9A19103F-16F7-4668-BE54-9A1E7A4F7556}") = "MusicX.Server", "MusicX.Server\MusicX.Server.csproj", "{AB09062A-83B9-4441-8D69-27E144875F6B}"
+Project("{9A19103F-16F7-4668-BE54-9A1E7A4F7556}") = "MusicX.Server", "..\server-dotnet\MusicX.Server\MusicX.Server.csproj", "{AB09062A-83B9-4441-8D69-27E144875F6B}"
 EndProject
 Project("{9A19103F-16F7-4668-BE54-9A1E7A4F7556}") = "MusicX.Shared", "MusicX.Shared\MusicX.Shared.csproj", "{05EE1D52-3FF7-4BEE-9213-B8CE70F7240C}"
 EndProject
