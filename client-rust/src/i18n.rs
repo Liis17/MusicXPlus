@@ -10,6 +10,8 @@ pub enum Language {
 pub struct Strings {
     pub title: &'static str,
     pub qr_hint: &'static str,
+    pub qr_session_expired: &'static str,
+    pub qr_session_rejected: &'static str,
     pub qr_loading: &'static str,
     pub qr_waiting: &'static str,
     pub qr_expired: &'static str,
@@ -37,6 +39,8 @@ pub struct Strings {
     pub qr_login: &'static str,
     pub timeout: &'static str,
     pub invalid: &'static str,
+    pub session_expired: &'static str,
+    pub music_denied: &'static str,
     pub network: &'static str,
     pub denied: &'static str,
     pub signup: &'static str,
@@ -84,6 +88,8 @@ pub struct Strings {
 
 const RU: Strings = Strings {
     title: "Вход в MusicX+",
+    qr_session_expired: "Сессия истекла. Отсканируйте QR-код в приложении VK, чтобы войти снова.",
+    qr_session_rejected: "VK отклонил сохранённый вход. Отсканируйте QR-код в приложении VK.",
     qr_hint: "Отсканируйте QR-код в приложении VK и подтвердите вход на телефоне.",
     qr_loading: "Получаем QR-код…",
     qr_waiting: "Ожидаем сканирование…",
@@ -112,6 +118,8 @@ const RU: Strings = Strings {
     qr_login: "Войти по QR-коду",
     timeout: "VK не ответил вовремя. Повторите запрос.",
     invalid: "VK отклонил сессию. Войдите снова.",
+    session_expired: "Срок действия сессии истёк. Войдите снова.",
+    music_denied: "Профиль открыт, но VK отклонил запрос музыки.",
     network: "Не удалось загрузить профиль VK. Попробуйте ещё раз.",
     denied: "VK не разрешил получить профиль с этим токеном.",
     signup: "Создать аккаунт",
@@ -159,6 +167,8 @@ const RU: Strings = Strings {
 
 const EN: Strings = Strings {
     title: "Sign in to MusicX+",
+    qr_session_expired: "Your session expired. Scan the QR code in the VK app to sign in again.",
+    qr_session_rejected: "VK rejected the saved session. Scan the QR code in the VK app to sign in again.",
     qr_hint: "Scan the QR code in the VK app and confirm the sign-in on your phone.",
     qr_loading: "Getting a QR code…",
     qr_waiting: "Waiting for the scan…",
@@ -187,6 +197,8 @@ const EN: Strings = Strings {
     qr_login: "Sign in with a QR code",
     timeout: "VK didn’t respond in time. Try again.",
     invalid: "VK rejected the session. Sign in again.",
+    session_expired: "Your session expired. Sign in again.",
+    music_denied: "VK rejected the music request. Your profile is still signed in.",
     network: "Couldn’t load your VK profile. Try again.",
     denied: "VK denied profile access for this token.",
     signup: "Create an account",

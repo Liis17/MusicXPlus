@@ -28,6 +28,12 @@ fn number(value: &Value) -> Option<u64> {
     value.as_u64().or_else(|| value.as_str()?.parse().ok())
 }
 
+// A zero lifetime gives us no useful deadline. Keep the issued pair and let
+// an actual authorization error trigger one refresh instead of a startup loop.
+fn deadline(ttl: u64) -> Option<u64> {
+    (ttl > 0).then(|| now().saturating_add(ttl))
+}
+
 fn field(value: &Value) -> Option<&str> {
     value.as_str().filter(|v| !v.trim().is_empty())
 }
@@ -43,7 +49,7 @@ impl Grant {
             user_id: number(&payload["user_id"]).filter(|id| *id != 0)?,
             refresh_token: field(&payload["refresh_token"])?.into(),
             device_id: field(&payload["device_id"])?.into(),
-            expires_at: number(&payload["expires_in"]).and_then(|ttl| now().checked_add(ttl)),
+            expires_at: number(&payload["expires_in"]).and_then(deadline),
         })
     }
 
@@ -51,14 +57,12 @@ impl Grant {
         if body["state"].as_str() != Some(state) || number(&body["user_id"]) != Some(self.user_id) {
             return Err(Error::InvalidResponse);
         }
-        let ttl = number(&body["expires_in"])
-            .filter(|t| *t > 0)
-            .ok_or(Error::InvalidResponse)?;
+        let ttl = number(&body["expires_in"]).ok_or(Error::InvalidResponse)?;
         let next = Self {
             refresh_token: field(&body["refresh_token"])
                 .ok_or(Error::InvalidResponse)?
                 .into(),
-            expires_at: Some(now().checked_add(ttl).ok_or(Error::InvalidResponse)?),
+            expires_at: deadline(ttl),
             ..self.clone()
         };
         Ok((
@@ -145,7 +149,7 @@ async fn execute_with<T: Send + 'static>(
         let attempt = request.clone();
         let current = session.clone();
         let result = smol::unblock(move || attempt(&current)).await;
-        if grant.is_none() || !matches!(result, Err(Error::InvalidToken)) {
+        if grant.is_none() || !matches!(result, Err(e) if e.rejects_session()) {
             return result;
         }
     }
@@ -225,7 +229,7 @@ mod tests {
             session(),
             |s| {
                 if s.access_token == "old" {
-                    Err::<(), _>(Error::InvalidToken)
+                    Err::<(), _>(Error::ExpiredToken)
                 } else {
                     Err(Error::Timeout)
                 }
@@ -269,6 +273,24 @@ mod tests {
     }
 
     #[test]
+    fn zero_lifetime_does_not_discard_a_rotated_pair_or_refresh_on_every_start() {
+        let mut s = session();
+        let response = json!({"state":"ok", "user_id":42, "access_token":"new",
+            "refresh_token":"rotated","expires_in":0});
+        let (token, next) = s.renewal.as_ref().unwrap().rotate(&response, "ok").unwrap();
+        assert!(next.refresh_token == "rotated");
+        s.access_token = token;
+        s.renewal = Some(next);
+        let result = smol::block_on(execute_with(
+            s,
+            |current| Ok(current.access_token == "new"),
+            |_| panic!(),
+            |_| panic!(),
+        ));
+        assert_eq!(result, Ok(true));
+    }
+
+    #[test]
     fn legacy_session_and_transient_failures_do_not_rotate() {
         let old: Session =
             serde_json::from_value(json!({"access_token":"old","user_id":42})).unwrap();
@@ -277,6 +299,7 @@ mod tests {
             (old, Error::InvalidToken),
             (session(), Error::Timeout),
             (session(), Error::InvalidResponse),
+            (session(), Error::Vk(1114)),
         ] {
             let result = smol::block_on(execute_with(
                 s,

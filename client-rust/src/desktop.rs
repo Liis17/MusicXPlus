@@ -2,7 +2,7 @@ use crate::{
     Language, Login,
     audio::Action,
     i18n::Strings,
-    library::{Library, Track},
+    library::{self, Library, Track},
     scramble, tray,
 };
 use gpui::{Context, Div, FontWeight, Pixels, Rgba, div, prelude::*, px, rgb, rgba};
@@ -478,8 +478,8 @@ impl Desktop {
             })
             .when(!queue && music && lib.page_error.is_some(), |d| {
                 d.when(!t.narrow, |d| {
-                    let message = if lib.page_error == Some(crate::library::Error::InvalidToken) {
-                        s.invalid
+                    let message = if lib.page_error.is_some_and(library::Error::rejects_session) {
+                        s.music_denied
                     } else {
                         s.page_error
                     };
@@ -512,10 +512,27 @@ impl Desktop {
             .pb(px(if music { 8. } else { 16. }))
             .child(header)
             .when(self.session_save_error, |d| {
+                let retry = t
+                    .button(s.retry)
+                    .id("retry-session-save")
+                    .on_click(cx.listener(|a, _, _, cx| {
+                        a.save_session();
+                        cx.notify();
+                    }));
                 d.child(
                     div()
-                        .text_color(t.accent)
-                        .child(t.label(s.session_save_error)),
+                        .flex()
+                        .items_center()
+                        .gap(px(12.))
+                        .mb(px(12.))
+                        .when(music, |d| d.pr(inset))
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_color(t.accent)
+                                .child(t.label(s.session_save_error)),
+                        )
+                        .child(retry),
                 )
             })
             .when(self.save_error, |d| {

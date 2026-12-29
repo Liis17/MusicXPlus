@@ -19,6 +19,7 @@ mod scroll;
 mod search;
 mod tray;
 
+use credentials::{LoginSession, Recovery};
 use i18n::Language;
 
 gpui::actions!(musicx, [Quit, Submit]);
@@ -43,7 +44,7 @@ struct Login {
     theme_changed: Option<Instant>,
     colors: Option<UISettings>,
     state: State,
-    session: Option<auth::Session>,
+    session: LoginSession,
     task: Option<gpui::Task<()>>,
     focus: gpui::FocusHandle,
 }
@@ -167,21 +168,27 @@ fn titlebar(
 }
 
 impl Login {
+    fn save_session(&mut self) {
+        if let LoginSession::Active(session) = &self.session {
+            self.desktop.session_save_error = credentials::save(session).is_err();
+        }
+    }
+
     fn remember(&mut self, session: &auth::Session) {
-        self.desktop.session_save_error = credentials::save(session).is_err();
-        self.session = Some(session.clone());
+        if matches!(self.session, LoginSession::Pending(_)) {
+            self.session = LoginSession::Pending(session.clone());
+            return;
+        }
+        self.session = LoginSession::Active(session.clone());
+        self.save_session();
     }
 
     fn restore(&mut self, cx: &mut Context<Self>) {
         self.task = Some(cx.spawn(async move |view, cx| {
             let saved = smol::unblock(credentials::load).await;
             let _ = view.update(cx, |this, cx| match saved {
-                Ok(Some(mut session)) => {
-                    if session.device_id.is_none() {
-                        session.device_id = Some(format!("{:016x}", fastrand::u64(..)));
-                        this.desktop.session_save_error = credentials::save(&session).is_err();
-                    }
-                    this.session = Some(session);
+                Ok(Some(session)) => {
+                    this.session = LoginSession::restored(session);
                     this.prepare(library::Refresh::Incremental, cx);
                 }
                 Ok(None) => this.start_qr(false, cx),
@@ -230,7 +237,7 @@ impl Login {
                         return None;
                     };
                     Some((
-                        this.session.clone()?,
+                        this.session.current()?.clone(),
                         lib.next_request(this.language.code())?,
                     ))
                 }) else {
@@ -263,30 +270,59 @@ impl Login {
     fn prepare(&mut self, refresh: library::Refresh, cx: &mut Context<Self>) {
         self.pages = None;
         self.desktop.player.queue.detach();
-        let Some(session) = self.session.clone() else {
+        let Some(session) = self.session.current().cloned() else {
             self.start_qr(false, cx);
             return;
         };
         let lang = self.language.code();
+        let restoring = matches!(self.session, LoginSession::Restored { .. });
         self.state = State::Preparing(Instant::now());
         self.task = Some(cx.spawn(async move |view, cx| {
             let result = renewal::execute(
                 session,
-                move |current| library::prepare(current, lang, refresh),
+                move |current| library::verify_profile(current, lang),
                 |updated| {
                     view.update(cx, |this, _| this.remember(updated))
                         .map_err(|_| library::Error::Unavailable)
                 },
             )
             .await;
-            let _ = view.update(cx, |this, cx| {
-                match result {
-                    Ok(library) => this.signed_in(library, cx),
-                    Err(error) => {
-                        this.desktop.reset();
-                        this.state = State::Failed(error);
-                    }
+            let profile = match result {
+                Ok(profile) => profile,
+                Err(error) => {
+                    let saved = if restoring && error.rejects_session() {
+                        smol::unblock(credentials::load).await.ok().flatten()
+                    } else {
+                        None
+                    };
+                    let _ = view.update(cx, |this, cx| match this.session.recover(error, saved) {
+                        Recovery::CheckNewer => this.prepare(refresh, cx),
+                        Recovery::RequestQr => {
+                            this.desktop.reset();
+                            this.start_qr(false, cx);
+                        }
+                        Recovery::ShowError => {
+                            this.desktop.reset();
+                            this.state = State::Failed(error);
+                            cx.notify();
+                        }
+                    });
+                    return;
                 }
+            };
+            // Persist immediately after verifying the account. A slow or
+            // rejected music request must not delay or undo the login.
+            let Ok(Some(current)) = view.update(cx, |this, _| {
+                if this.session.confirm(profile.user_id()) || this.desktop.session_save_error {
+                    this.save_session();
+                }
+                this.session.current().cloned()
+            }) else {
+                return;
+            };
+            let library = smol::unblock(move || profile.load(&current, lang, refresh)).await;
+            let _ = view.update(cx, |this, cx| {
+                this.signed_in(library, cx);
                 cx.notify();
             });
         }));
@@ -389,7 +425,7 @@ impl Login {
                     }
                     Ok(auth::Poll::Confirmed(session)) => {
                         let _ = view.update(cx, |this, cx| {
-                            this.remember(&session);
+                            this.session = LoginSession::Pending(session);
                             this.prepare(library::Refresh::Incremental, cx);
                         });
                         break;
@@ -470,7 +506,7 @@ impl Login {
 
     fn logout(&mut self, cx: &mut Context<Self>) {
         self.task = None;
-        self.session = None;
+        self.session = LoginSession::Empty;
         self.pages = None;
         self.desktop.covers.clear(cx);
         self.desktop.reset();
@@ -576,7 +612,11 @@ impl Login {
         use library::Error;
         let message = match &self.state {
             State::LoadingQr(_) => text.qr_loading,
-            State::Qr { .. } => text.qr_hint,
+            State::Qr { .. } => match self.session {
+                LoginSession::Rejected(Error::ExpiredToken) => text.qr_session_expired,
+                LoginSession::Rejected(_) => text.qr_session_rejected,
+                _ => text.qr_hint,
+            },
             State::Expired => text.qr_expired,
             State::Cancelled => text.qr_cancelled,
             State::QrError => text.qr_error,
@@ -586,6 +626,7 @@ impl Login {
             State::SessionReadError => text.session_read_error,
             State::SessionClearError => text.session_clear_error,
             State::Failed(Error::InvalidToken) => text.invalid,
+            State::Failed(Error::ExpiredToken) => text.session_expired,
             State::Failed(Error::Vk(3 | 7 | 15 | 201) | Error::Http(403)) => text.denied,
             State::Failed(Error::Vk(8)) => text.bad_request,
             State::Failed(Error::InvalidResponse) => text.bad_response,
@@ -595,7 +636,7 @@ impl Login {
             State::SignedIn(library) => match &library.tracks {
                 Ok(tracks) if tracks.is_empty() => text.empty,
                 Ok(_) => text.tracks,
-                Err(Error::InvalidToken) => text.invalid,
+                Err(Error::ExpiredToken | Error::InvalidToken) => text.music_denied,
                 Err(Error::Vk(3)) => text.unsupported,
                 Err(Error::Vk(7 | 15 | 201) | Error::Http(403)) => text.restricted,
                 Err(Error::Vk(8)) => text.bad_request,
@@ -778,16 +819,19 @@ impl Login {
                             .on_click(cx.listener(|this, _, _, cx| this.restore(cx))),
                     )
                 })
-                .when(self.session.is_some(), |card| {
+                .when(self.session.current().is_some(), |card| {
                     card.child(button(text.retry, true).id("retry").mt(px(20.)).on_click(
                         cx.listener(|this, _, _, cx| this.prepare(library::Refresh::Full, cx)),
                     ))
                 })
                 .child(
-                    button(text.qr_login, false)
-                        .id("qr-login")
-                        .mt(px(10.))
-                        .on_click(cx.listener(|this, _, _, cx| this.start_qr(false, cx))),
+                    button(
+                        text.qr_login,
+                        matches!(self.session, LoginSession::Rejected(_)),
+                    )
+                    .id("qr-login")
+                    .mt(px(10.))
+                    .on_click(cx.listener(|this, _, _, cx| this.start_qr(false, cx))),
                 ),
         };
         div()
@@ -970,7 +1014,7 @@ fn main() {
                         theme_changed: None,
                         colors: system_colors(cx),
                         state: State::LoadingQr(Instant::now()),
-                        session: None,
+                        session: LoginSession::Empty,
                         task: None,
                         focus,
                     }

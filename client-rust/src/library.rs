@@ -97,11 +97,18 @@ impl Track {
 #[derive(Debug, PartialEq, Clone, Copy)]
 pub enum Error {
     InvalidToken,
+    ExpiredToken,
     Vk(u64),
     Http(u16),
     InvalidResponse,
     Timeout,
     Unavailable,
+}
+
+impl Error {
+    pub fn rejects_session(self) -> bool {
+        matches!(self, Self::InvalidToken | Self::ExpiredToken)
+    }
 }
 
 #[derive(Deserialize)]
@@ -143,11 +150,15 @@ fn parse_profile(body: serde_json::Value) -> Result<Profile, Error> {
     Ok(profile)
 }
 
-pub fn prepare(
+pub struct VerifiedProfile {
+    client: Client,
+    profile: Profile,
+}
+
+pub fn verify_profile(
     session: &crate::auth::Session,
     lang: &str,
-    refresh: Refresh,
-) -> Result<Library, Error> {
+) -> Result<VerifiedProfile, Error> {
     let client = Client::builder()
         .user_agent(concat!("MusicX+/", env!("CARGO_PKG_VERSION"), " (Windows)"))
         .timeout(Duration::from_secs(12))
@@ -155,55 +166,69 @@ pub fn prepare(
         .redirect(Policy::none())
         .build()
         .map_err(|_| Error::Unavailable)?;
-    let call = |method| {
-        request(
-            &client,
-            &session.access_token,
-            session.device_id.as_deref(),
-            lang,
-            method,
-        )
-    };
-    let profile = parse_profile(call(Method::Profile(session.user_id))?)?;
+    let profile = parse_profile(request(
+        &client,
+        &session.access_token,
+        session.device_id.as_deref(),
+        lang,
+        Method::Profile(session.user_id),
+    )?)?;
     if session.user_id.is_some_and(|id| id != profile.id) {
         return Err(Error::InvalidResponse);
     }
-    std::thread::scope(|scope| {
-        let photo = scope.spawn(|| {
-            profile
-                .photos()
-                .find_map(|url| public_image(&client, url, 160))
-        });
-        let (total, tracks) = collection(&profile, call);
-        // A music-only rejection must not discard a successfully loaded profile.
-        if session.renewal.is_some() && matches!(tracks, Err(Error::InvalidToken)) {
-            return Err(Error::InvalidToken);
-        }
-        let next = tracks
-            .as_ref()
-            .ok()
-            .and_then(|list| next_offset(0, list.len(), total));
-        let cached = if refresh == Refresh::Incremental && next.is_some() {
-            cache::load(profile.id)
-        } else {
-            None
-        };
-        let mut library = Library {
-            cached,
-            client: client.clone(),
-            next,
-            page_error: None,
-            user_id: profile.id,
-            name: format!("{} {}", profile.first_name, profile.last_name)
-                .trim()
-                .to_owned(),
-            avatar: photo.join().ok().flatten(),
-            total,
-            tracks,
-        };
-        library.reuse_tail();
-        Ok(library)
-    })
+    Ok(VerifiedProfile { client, profile })
+}
+
+impl VerifiedProfile {
+    pub fn user_id(&self) -> u64 {
+        self.profile.id
+    }
+
+    pub fn load(self, session: &crate::auth::Session, lang: &str, refresh: Refresh) -> Library {
+        let Self { client, profile } = self;
+        std::thread::scope(|scope| {
+            let photo = scope.spawn(|| {
+                profile
+                    .photos()
+                    .find_map(|url| public_image(&client, url, 160))
+            });
+            // Only a failed profile check can reject sign-in. A music-only error
+            // belongs to the library, even when the account has a refresh grant.
+            let (total, tracks) = collection(&profile, |method| {
+                request(
+                    &client,
+                    &session.access_token,
+                    session.device_id.as_deref(),
+                    lang,
+                    method,
+                )
+            });
+            let next = tracks
+                .as_ref()
+                .ok()
+                .and_then(|list| next_offset(0, list.len(), total));
+            let cached = if refresh == Refresh::Incremental && next.is_some() {
+                cache::load(profile.id)
+            } else {
+                None
+            };
+            let mut library = Library {
+                cached,
+                client: client.clone(),
+                next,
+                page_error: None,
+                user_id: profile.id,
+                name: format!("{} {}", profile.first_name, profile.last_name)
+                    .trim()
+                    .to_owned(),
+                avatar: photo.join().ok().flatten(),
+                total,
+                tracks,
+            };
+            library.reuse_tail();
+            library
+        })
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -405,7 +430,8 @@ fn request(
 fn response(mut body: serde_json::Value) -> Result<serde_json::Value, Error> {
     if let Some(error) = body.get("error") {
         return Err(match error["error_code"].as_u64() {
-            Some(5 | 1114 | 1117) => Error::InvalidToken,
+            Some(5) => Error::InvalidToken,
+            Some(1117) => Error::ExpiredToken,
             Some(code) => Error::Vk(code),
             None => Error::InvalidResponse,
         });
@@ -530,12 +556,19 @@ mod tests {
 
     #[test]
     fn profile_count_survives_an_unavailable_track_list() {
-        let (total, tracks) = collection(&profile_with_count(Some(1256)), |method| match method {
-            Method::Tracks(42, 0) => Ok(json!({"error":{"error_code":8}})),
-            _ => panic!("wrong method or owner"),
-        });
-        assert_eq!(total, Some(1256));
-        assert_eq!(tracks.err(), Some(Error::Vk(8)));
+        for (code, error) in [
+            (8, Error::Vk(8)),
+            (5, Error::InvalidToken),
+            (1117, Error::ExpiredToken),
+        ] {
+            let (total, tracks) =
+                collection(&profile_with_count(Some(1256)), |method| match method {
+                    Method::Tracks(42, 0) => Ok(json!({"error":{"error_code":code}})),
+                    _ => panic!("wrong method or owner"),
+                });
+            assert_eq!(total, Some(1256));
+            assert_eq!(tracks.err(), Some(error));
+        }
     }
 
     #[test]
@@ -678,6 +711,13 @@ mod tests {
     }
 
     #[test]
+    fn anonymous_token_expiry_does_not_reject_the_users_saved_login() {
+        let err = json!({"error":{"error_code":1114}});
+        assert_eq!(parse_profile(err.clone()).err(), Some(Error::Vk(1114)));
+        assert_eq!(parse_tracks(err).err(), Some(Error::Vk(1114)));
+    }
+
+    #[test]
     fn profile_requires_one_user_and_rejects_expired_sessions() {
         let profile =
             parse_profile(json!({"response":[{"id":1,"first_name":"A","last_name":"B"}]})).unwrap();
@@ -691,10 +731,10 @@ mod tests {
             parse_profile(json!({"response":[{"id":0,"first_name":"","last_name":""}]})).err(),
             Some(Error::InvalidResponse)
         );
-        for code in [5, 1114, 1117] {
+        for (code, error) in [(5, Error::InvalidToken), (1117, Error::ExpiredToken)] {
             let body = json!({"error":{"error_code":code}});
-            assert_eq!(parse_profile(body.clone()).err(), Some(Error::InvalidToken));
-            assert_eq!(parse_tracks(body).err(), Some(Error::InvalidToken));
+            assert_eq!(parse_profile(body.clone()).err(), Some(error));
+            assert_eq!(parse_tracks(body).err(), Some(error));
         }
     }
 

@@ -297,7 +297,8 @@ impl Login {
         let refresh = if matches!(attempt, Attempt::Refresh) {
             let offset = index.saturating_sub(library::PAGE_SIZE / 2);
             self.session
-                .clone()
+                .current()
+                .cloned()
                 .map(|session| (session, lib.page_request(self.language.code(), offset)))
         } else {
             None
