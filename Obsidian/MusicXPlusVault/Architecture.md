@@ -1,0 +1,32 @@
+# Архитектура MusicXPlus
+
+[[Index|К началу]]
+
+Клиент получает каталог и источники звука у музыкальных сервисов. Собственный сервер координирует слушателей и принимает метрики. Сайт отдельно раздаёт страницу загрузки.
+
+## Проекты
+
+В `MusicX.sln` входят первые девять проектов. Сайт собирается отдельно.
+
+| Проект | Стек и назначение | Зависимости внутри репозитория |
+|---|---|---|
+| `MusicX/MusicX.csproj` | WPF, .NET 10 для Windows. Окна, команды и плеер | MusicX.Core, FFMediaToolkit, IF.Lastfm.Core, PsCompiler при сборке |
+| `MusicX.Core/MusicX.Core.csproj` | .NET 10. Клиенты VK, Boom, сервера и Discord | MusicX.Shared, DiscordRPC |
+| `MusicX.Server/MusicX.Server.csproj` | ASP.NET Core 10. HTTP, Razor и SignalR | MusicX.Shared |
+| `MusicX.Shared/MusicX.Shared.csproj` | .NET 10. Модели треков и сессий, регистрация типов | SignalR.Protobuf |
+| `SignalR.Protobuf/SignalR.Protobuf.csproj` | .NET 10. Бинарный протокол SignalR | Используется через MusicX.Shared |
+| `DiscordRPC/DiscordRPC.csproj` | .NET Standard 2.0. Связь с клиентом Discord | Вызывается из MusicX.Core |
+| `FFMediaToolkit/FFMediaToolkit.csproj` | .NET Standard 2.0 и 2.1. Работа с FFmpeg | Используется источниками звука MusicX |
+| `IF.Lastfm.Core/IF.Lastfm.Core.csproj` | .NET 10. API Last.fm и скробблинг | Сервисы регистрирует MusicX |
+| `PsCompiler/PsCompiler.csproj` | Консольная утилита .NET 10 для шейдеров | Зависимость сборки MusicX |
+| `MusicX.Site/musicx-site/package.json` | React 18, UIkit, react-scripts | Отдельный [[Delivery/Site|сайт]] |
+
+## Как проходит действие пользователя
+
+1. [[Desktop/Startup|Клиент]] собирает контейнер зависимостей и открывает выбор аккаунта либо главное окно.
+2. [[Desktop/Playback|Плеер]] получает плейлист, формирует очередь и открывает источник трека. На смену трека реагируют [[Desktop/Integrations|интеграции]].
+3. Владелец [[Backend/ListenTogether|сессии]] передаёт сведения о треке и состояние воспроизведения через [[Backend/Server|сервер]]. Слушатели воспроизводят трек у себя.
+
+## Границы изменений
+
+При изменении модели трека проверь сериализацию состояния клиента и сетевые контракты. При изменении поставки сверь [[Delivery/Build|настройки сборки]] и адрес назначения релиза. Владелец форка ограничил работу репозиторием `Liis17/MusicXPlus`.
