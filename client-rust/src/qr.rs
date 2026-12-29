@@ -40,7 +40,7 @@ pub fn check(item: Option<ClipboardItem>) -> Status {
     } else {
         image.into_luma8()
     };
-    // Only locate the grid. The payload is never decoded or passed to VK ID.
+    // Only locate the grid. The payload is never decoded.
     if !rqrr::PreparedImage::prepare(gray.clone())
         .detect_grids()
         .is_empty()
