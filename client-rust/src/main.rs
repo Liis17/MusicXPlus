@@ -1,5 +1,9 @@
 #![windows_subsystem = "windows"]
 
+mod tray;
+
+gpui::actions!(musicx, [Quit]);
+
 use gpui::{
     App, Bounds, Context, FontWeight, TitlebarOptions, Window, WindowAppearance,
     WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowOptions, canvas, div, fill,
@@ -257,9 +261,10 @@ impl Login {
             .child(
                 div()
                     .absolute()
-                    .left(px(16.))
-                    .right(px(16.))
-                    .bottom(px(12.))
+                    .left(px(11.))
+                    .right(px(11.))
+                    .bottom(px(7.))
+                    .opacity(0.5)
                     .text_size(px(12.))
                     .line_height(px(16.))
                     .text_color(secondary)
@@ -321,6 +326,8 @@ impl Render for Login {
 
 fn main() {
     gpui_platform::application().run(|cx: &mut App| {
+        cx.on_action(|_: &Quit, cx| cx.quit());
+        cx.bind_keys([gpui::KeyBinding::new("ctrl-q", Quit, None)]);
         let bounds = Bounds::centered(None, size(px(1280.), px(720.)), cx);
         cx.open_window(
             WindowOptions {
@@ -335,6 +342,7 @@ fn main() {
                 ..Default::default()
             },
             |window, cx| {
+                tray::install(window);
                 cx.new(|cx| {
                     cx.observe_window_appearance(window, |view: &mut Login, _, cx| {
                         view.theme_changed = Some(Instant::now());

@@ -2692,9 +2692,11 @@ name = "musicxplus"
 version = "0.1.0"
 dependencies = [
  "async-channel",
+ "embed-resource",
  "gpui",
  "gpui_platform",
  "qrcode",
+ "raw-window-handle",
  "windows 0.62.2",
 ]
 
