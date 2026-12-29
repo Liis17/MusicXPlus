@@ -931,7 +931,8 @@ fn main() {
                 ..Default::default()
             },
             |window, cx| {
-                tray::install(window);
+                let language = Language::load();
+                tray::install(window, language);
                 let view = cx.new(|cx| {
                     cx.observe_window_appearance(window, |view: &mut Login, _, cx| {
                         view.theme_changed = view.desktop.animations().then(Instant::now);
@@ -943,7 +944,7 @@ fn main() {
                     Login {
                         desktop: desktop::Desktop::load(),
                         pages: None,
-                        language: Language::load(),
+                        language,
                         scramble: None,
                         theme_changed: None,
                         colors: system_colors(cx),

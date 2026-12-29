@@ -107,6 +107,7 @@ fn write(file: &str, value: &impl Serialize) -> std::io::Result<()> {
 impl Login {
     pub(super) fn switch_language(&mut self) {
         self.language = self.language.other();
+        tray::MENU_LANGUAGE.set(self.language);
         self.desktop.save_error = self.language.save().is_err();
         self.scramble = self.desktop.animations().then(scramble::Scramble::new);
     }
