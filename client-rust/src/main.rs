@@ -1,5 +1,7 @@
 #![windows_subsystem = "windows"]
 
+mod auth;
+mod credentials;
 mod i18n;
 mod scramble;
 mod tray;
@@ -10,11 +12,10 @@ gpui::actions!(musicx, [Quit]);
 
 use gpui::{
     App, Bounds, Context, FontWeight, TitlebarOptions, Window, WindowAppearance,
-    WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowOptions, canvas, div, fill,
-    point, prelude::*, px, rgb, rgba, size, svg,
+    WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowOptions, div, prelude::*,
+    px, rgb, rgba, size, svg,
 };
-use qrcode::{Color, EcLevel, QrCode};
-use std::{rc::Rc, time::Instant};
+use std::time::Instant;
 use windows::{
     Foundation::TypedEventHandler,
     UI::ViewManagement::{UIColorType, UISettings},
@@ -25,8 +26,17 @@ struct Login {
     scramble: Option<scramble::Scramble>,
     theme_changed: Option<Instant>,
     colors: Option<UISettings>,
-    code: Rc<QrCode>,
-    show_help: bool,
+    app_id: u64,
+    state: State,
+    task: Option<gpui::Task<()>>,
+}
+
+enum State {
+    Ready,
+    Waiting,
+    Checking,
+    SignedIn(auth::Session),
+    Failed { error: auth::Error, restoring: bool },
 }
 
 fn system_colors(cx: &mut Context<Login>) -> Option<UISettings> {
@@ -92,62 +102,75 @@ fn titlebar(maximized: bool, dark: bool) -> impl IntoElement {
         .child(control(Close, "\u{e8bb}"))
 }
 
-fn qr_tile(code: Rc<QrCode>) -> impl IntoElement {
-    let width = code.width();
-    let side = px(width as f32 * 5.);
-    let modules = canvas(
-        |_, _, _| (),
-        move |bounds, _, window, _| {
-            let mut square = |x: usize, y: usize, cells: usize, radius: f32, color| {
-                let origin = bounds.origin + point(px(x as f32 * 5.), px(y as f32 * 5.));
-                let edge = px(cells as f32 * 5.);
-                window.paint_quad(
-                    fill(Bounds::new(origin, size(edge, edge)), rgb(color))
-                        .corner_radii(px(radius)),
-                );
-            };
-            for y in 0..width {
-                for x in 0..width {
-                    if (x < 7 && (y < 7 || y >= width - 7)) || (x >= width - 7 && y < 7) {
-                        continue;
-                    }
-                    if code[(x, y)] == Color::Dark {
-                        square(x, y, 1, 1.1, 0x101010);
-                    }
-                }
-            }
-            for (x, y) in [(0, 0), (width - 7, 0), (0, width - 7)] {
-                square(x, y, 7, 7., 0x101010);
-                square(x + 1, y + 1, 5, 3., 0xffffff);
-                square(x + 2, y + 2, 3, 3., 0x101010);
-            }
-        },
-    );
-    div()
-        .relative()
-        .flex()
-        .items_center()
-        .justify_center()
-        .size(side + px(40.))
-        .rounded(px(16.))
-        .bg(rgb(0xffffff))
-        .child(modules.size(side))
-        .child(
-            div()
-                .absolute()
-                .p(px(5.))
-                .rounded(px(11.))
-                .bg(rgb(0xffffff))
-                .child(
-                    svg()
-                        .data(include_bytes!("vk.svg"))
-                        .size(px(30.))
-                        .text_color(rgb(0x0077ff)),
-                ),
-        )
-}
-
 impl Login {
+    fn start(&mut self, dark: bool, cx: &mut Context<Self>) {
+        let app = self.app_id;
+        let language = self.language;
+        self.state = State::Waiting;
+        self.task = Some(cx.spawn(async move |view, cx| {
+            let result = async {
+                let attempt = auth::Attempt::start(app, language, dark).await?;
+                view.update(cx, |_, cx| cx.open_url(attempt.url.as_str()))
+                    .map_err(|_| auth::Error::Denied)?;
+                attempt.wait(language.strings().reply).await
+            }
+            .await;
+            let _ = view.update(cx, |this, cx| match result {
+                Ok(code) => this.check(Some(code), cx),
+                Err(error) => {
+                    this.state = State::Failed {
+                        error,
+                        restoring: false,
+                    };
+                    cx.notify();
+                }
+            });
+        }));
+        cx.notify();
+    }
+
+    fn check(&mut self, code: Option<auth::Code>, cx: &mut Context<Self>) {
+        let app = self.app_id;
+        let restoring = code.is_none();
+        self.state = State::Checking;
+        self.task = Some(cx.spawn(async move |view, cx| {
+            let result = smol::unblock(move || auth::sign_in(app, code)).await;
+            let _ = view.update(cx, |this, cx| {
+                this.state = match result {
+                    Ok(Some(session)) => {
+                        let delay = session.renew_after;
+                        this.task = Some(cx.spawn(async move |view, cx| {
+                            smol::Timer::after(delay).await;
+                            let _ = view.update(cx, |this, cx| this.check(None, cx));
+                        }));
+                        State::SignedIn(session)
+                    }
+                    Ok(None) => State::Ready,
+                    Err(error) => State::Failed { error, restoring },
+                };
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    fn reset(&mut self, cx: &mut Context<Self>) {
+        // Dropping the waiting task releases both callback sockets.
+        self.task = None;
+        self.state = if matches!(self.state, State::Waiting) {
+            State::Ready
+        } else {
+            match credentials::clear(self.app_id) {
+                Ok(()) => State::Ready,
+                Err(error) => State::Failed {
+                    error,
+                    restoring: true,
+                },
+            }
+        };
+        cx.notify();
+    }
+
     fn content(
         &self,
         dark: bool,
@@ -177,7 +200,7 @@ impl Login {
                 .hover(|s| s.underline())
                 .child(animated(label))
         };
-        let button = |label: &'static str| {
+        let button = |label: &'static str, primary: bool| {
             div()
                 .flex()
                 .w_full()
@@ -186,13 +209,136 @@ impl Login {
                 .items_center()
                 .rounded(px(5.))
                 .bg(surface)
+                .when(primary, |s| {
+                    s.bg(accent)
+                        .text_color(rgb(if dark { 0x101010 } else { 0xffffff }))
+                })
                 .border_1()
                 .border_color(rgba(if dark { 0xffffff14 } else { 0x00000020 }))
                 .cursor_pointer()
-                .hover(|s| s.bg(rgba(if dark { 0xffffff1a } else { 0xffffffff })))
+                .hover(|s| {
+                    if primary {
+                        s.bg(accent.opacity(0.9))
+                    } else {
+                        s.bg(rgba(if dark { 0xffffff1a } else { 0xffffffff }))
+                    }
+                })
                 .child(animated(label))
         };
 
+        use auth::Error;
+        let message = match &self.state {
+            State::Ready => text.intro,
+            State::Waiting => text.waiting,
+            State::Checking => text.loading,
+            State::SignedIn(_) => text.signed_in,
+            State::Failed { error, .. } => match error {
+                Error::Port => text.port,
+                Error::Timeout => text.timeout,
+                Error::Denied => text.denied,
+                Error::Network => text.network,
+                Error::Invalid => text.invalid,
+                Error::Storage => text.storage,
+            },
+        };
+        let card = div()
+            .w(px(368.))
+            .px(px(30.))
+            .py(px(30.))
+            .flex()
+            .flex_col()
+            .items_center()
+            .rounded(px(10.))
+            .border_1()
+            .border_color(rgba(0x00000015))
+            .bg(surface)
+            .child(
+                svg()
+                    .data(include_bytes!("vk.svg"))
+                    .size(px(64.))
+                    .text_color(rgb(0x0077ff)),
+            )
+            .child(
+                div()
+                    .mt(px(20.))
+                    .text_center()
+                    .text_size(px(22.))
+                    .line_height(px(30.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(match &self.state {
+                        State::SignedIn(session) => session.name.clone().into_any_element(),
+                        _ => animated(text.title),
+                    }),
+            )
+            .child(
+                div()
+                    .mt(px(8.))
+                    .text_center()
+                    .text_color(secondary)
+                    .child(animated(message)),
+            );
+        let card = match &self.state {
+            State::Checking => card,
+            State::Waiting => card.child(
+                button(text.cancel, false)
+                    .id("cancel")
+                    .mt(px(24.))
+                    .on_click(cx.listener(|this, _, _, cx| this.reset(cx))),
+            ),
+            State::SignedIn(_) => card.child(
+                button(text.logout, false)
+                    .id("logout")
+                    .mt(px(24.))
+                    .on_click(cx.listener(|this, _, _, cx| this.reset(cx))),
+            ),
+            _ => card
+                .when(
+                    matches!(
+                        self.state,
+                        State::Failed {
+                            error: Error::Network | Error::Storage | Error::Invalid,
+                            restoring: true
+                        }
+                    ),
+                    |s| {
+                        s.child(
+                            button(text.retry, false)
+                                .id("retry")
+                                .mt(px(16.))
+                                .on_click(cx.listener(|this, _, _, cx| this.check(None, cx))),
+                        )
+                    },
+                )
+                .child(
+                    button(text.login, true)
+                        .id("login")
+                        .mt(px(16.))
+                        .on_click(cx.listener(move |this, _, _, cx| this.start(dark, cx))),
+                )
+                .child(
+                    button(text.signup, false)
+                        .id("signup")
+                        .mt(px(10.))
+                        .on_click(|_, _, cx| cx.open_url("https://vk.ru/join")),
+                )
+                .when(
+                    matches!(
+                        self.state,
+                        State::Failed {
+                            restoring: true,
+                            ..
+                        }
+                    ),
+                    |s| {
+                        s.child(
+                            link(text.logout)
+                                .id("forget")
+                                .mt(px(14.))
+                                .on_click(cx.listener(|this, _, _, cx| this.reset(cx))),
+                        )
+                    },
+                ),
+        };
         div()
             .size_full()
             .flex()
@@ -204,68 +350,7 @@ impl Login {
             .line_height(px(20.))
             .text_color(rgb(if dark { 0xffffff } else { 0x191919 }))
             .child(titlebar(maximized, dark))
-            .child(
-                div()
-                    .w(px(368.))
-                    .px(px(30.))
-                    .py(px(if self.show_help { 14. } else { 30. }))
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .rounded(px(10.))
-                    .border_1()
-                    .border_color(rgba(0x00000015))
-                    .bg(surface)
-                    .child(qr_tile(self.code.clone()))
-                    .child(
-                        div()
-                            .mt(px(20.))
-                            .text_size(px(22.))
-                            .line_height(px(30.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(animated(text.title)),
-                    )
-                    .child(
-                        div()
-                            .mt(px(6.))
-                            .text_color(secondary)
-                            .child(animated(text.scan)),
-                    )
-                    .child(
-                        link(if self.show_help {
-                            text.hide_hint
-                        } else {
-                            text.show_hint
-                        })
-                        .id("instructions")
-                        .mt(px(6.))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.show_help = !this.show_help;
-                            cx.notify();
-                        })),
-                    )
-                    .when(self.show_help, |s| {
-                        s.child(
-                            div()
-                                .mt(px(10.))
-                                .text_center()
-                                .text_color(secondary)
-                                .child(animated(text.hint)),
-                        )
-                    })
-                    .child(
-                        button(text.other)
-                            .id("other")
-                            .mt(px(24.))
-                            .on_click(|_, _, cx| cx.open_url("https://vk.com/")),
-                    )
-                    .child(
-                        button(text.signup)
-                            .id("signup")
-                            .mt(px(10.))
-                            .on_click(|_, _, cx| cx.open_url("https://vk.com/join")),
-                    ),
-            )
+            .child(card)
             .child(
                 div()
                     .flex()
@@ -409,20 +494,17 @@ fn main() {
                         cx.notify();
                     })
                     .detach();
-                    Login {
+                    let mut login = Login {
                         language: Language::load(),
                         scramble: None,
                         theme_changed: None,
                         colors: system_colors(cx),
-                        code: Rc::new(
-                            QrCode::with_error_correction_level(
-                                b"MusicXPlus: VK ID demo (no sign-in)",
-                                EcLevel::H,
-                            )
-                            .unwrap(),
-                        ),
-                        show_help: false,
-                    }
+                        app_id: auth::client_id(),
+                        state: State::Ready,
+                        task: None,
+                    };
+                    login.check(None, cx);
+                    login
                 })
             },
         )
