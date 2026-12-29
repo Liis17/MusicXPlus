@@ -27,6 +27,7 @@ use windows::{
 
 struct Login {
     desktop: desktop::Desktop,
+    pages: Option<gpui::Task<()>>,
     language: Language,
     scramble: Option<scramble::Scramble>,
     theme_changed: Option<Instant>,
@@ -142,7 +143,52 @@ impl Login {
         cx.notify();
     }
 
+    fn signed_in(&mut self, library: library::Library, cx: &mut Context<Self>) {
+        self.desktop.open(library.user_id);
+        self.state = State::SignedIn(library);
+        self.load_pages(cx);
+    }
+
+    fn load_pages(&mut self, cx: &mut Context<Self>) {
+        let State::SignedIn(lib) = &mut self.state else {
+            return;
+        };
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        if lib.next.is_none() {
+            return;
+        }
+        lib.page_error = None;
+        self.pages = Some(cx.spawn(async move |view, cx| {
+            loop {
+                smol::Timer::after(Duration::from_millis(450)).await;
+                let Ok(Some(fetch)) = view.update(cx, |this, _| {
+                    let State::SignedIn(lib) = &this.state else {
+                        return None;
+                    };
+                    lib.next_request(session.clone(), this.language.code())
+                }) else {
+                    break;
+                };
+                let result = smol::unblock(fetch).await;
+                let Ok(true) = view.update(cx, |this, cx| {
+                    let State::SignedIn(lib) = &mut this.state else {
+                        return false;
+                    };
+                    lib.append_page(result);
+                    cx.notify();
+                    lib.page_error.is_none() && lib.next.is_some()
+                }) else {
+                    break;
+                };
+            }
+        }));
+        cx.notify();
+    }
+
     fn prepare(&mut self, cx: &mut Context<Self>) {
+        self.pages = None;
         let Some(session) = self.session.as_ref() else {
             self.start_qr(false, cx);
             return;
@@ -162,8 +208,7 @@ impl Login {
                 .update(cx, |this, cx| {
                     match result {
                         Ok(library) => {
-                            this.desktop.open(library.user_id);
-                            this.state = State::SignedIn(library);
+                            this.signed_in(library, cx);
                         }
                         Err(library::Error::InvalidToken) => {
                             this.session = None;
@@ -297,17 +342,14 @@ impl Login {
                         })
                         .await;
                         let _ = view.update(cx, |this, cx| {
-                            this.state = match result {
-                                Ok(library) => {
-                                    this.desktop.open(library.user_id);
-                                    State::SignedIn(library)
-                                }
+                            match result {
+                                Ok(library) => this.signed_in(library, cx),
                                 Err(library::Error::InvalidToken) => {
                                     this.session = None;
                                     let _ = credentials::clear();
-                                    State::Failed(library::Error::InvalidToken)
+                                    this.state = State::Failed(library::Error::InvalidToken)
                                 }
-                                Err(error) => State::Failed(error),
+                                Err(error) => this.state = State::Failed(error),
                             };
                             cx.notify();
                         });
@@ -395,6 +437,7 @@ impl Login {
     fn logout(&mut self, cx: &mut Context<Self>) {
         self.task = None;
         self.session = None;
+        self.pages = None;
         self.desktop.reset();
         let _ = credentials::clear();
         self.start_qr(false, cx);
@@ -873,6 +916,7 @@ fn main() {
                     window.focus(&focus, cx);
                     Login {
                         desktop: desktop::Desktop::load(),
+                        pages: None,
                         language: Language::load(),
                         scramble: None,
                         theme_changed: None,

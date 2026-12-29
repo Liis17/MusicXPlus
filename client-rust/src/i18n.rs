@@ -72,6 +72,9 @@ pub struct Strings {
     pub off: &'static str,
     pub storage_error: &'static str,
     pub loaded: &'static str,
+    pub loading: &'static str,
+    pub count_diff: &'static str,
+    pub page_error: &'static str,
     pub notice: &'static str,
 }
 
@@ -140,6 +143,9 @@ const RU: Strings = Strings {
     off: "Откл.",
     storage_error: "Не удалось сохранить изменения на диске.",
     loaded: "Загружено",
+    loading: "Загружаем треки…",
+    count_diff: "Список VK короче, чем указано в профиле.",
+    page_error: "Не удалось загрузить следующую страницу.",
     notice: "Music X и MusicX+ не связаны с компанией VK и не одобрены ею.",
 };
 
@@ -208,6 +214,9 @@ const EN: Strings = Strings {
     off: "Off",
     storage_error: "Could not save changes to disk.",
     loaded: "Loaded",
+    loading: "Loading tracks…",
+    count_diff: "VK returned fewer tracks than the profile count.",
+    page_error: "Could not load the next page.",
     notice: "Music X and MusicX+ are not affiliated with or endorsed by VK.",
 };
 

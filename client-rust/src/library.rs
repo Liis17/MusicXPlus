@@ -12,22 +12,27 @@ use std::{
     time::Duration,
 };
 
+const PAGE_SIZE: usize = 250;
+
 pub struct Library {
+    client: Client,
+    pub next: Option<usize>,
+    pub page_error: Option<Error>,
     pub user_id: u64,
     pub name: String,
     pub avatar: Option<Arc<RenderImage>>,
     pub total: Option<u64>,
-    pub tracks: Result<Arc<[Track]>, Error>,
+    pub tracks: Result<Arc<Vec<Track>>, Error>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Clone, PartialEq)]
 pub struct Album {
     pub title: Option<String>,
     pub id: Option<i64>,
     pub owner_id: Option<i64>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Clone, PartialEq)]
 pub struct Track {
     pub id: Option<i64>,
     pub owner_id: Option<i64>,
@@ -107,7 +112,14 @@ pub fn prepare(
         if matches!(tracks, Err(Error::InvalidToken)) {
             return Err(Error::InvalidToken);
         }
+        let next = tracks
+            .as_ref()
+            .ok()
+            .and_then(|list| next_offset(0, list.len(), total));
         Ok(Library {
+            client: client.clone(),
+            next,
+            page_error: None,
             user_id: profile.id,
             name: format!("{} {}", profile.first_name, profile.last_name)
                 .trim()
@@ -121,18 +133,18 @@ pub fn prepare(
 
 enum Method {
     Profile(Option<u64>),
-    Tracks(u64),
+    Tracks(u64, usize),
 }
 
 fn collection(
     profile: &Profile,
     call: impl Fn(Method) -> Result<serde_json::Value, Error>,
-) -> (Option<u64>, Result<Arc<[Track]>, Error>) {
+) -> (Option<u64>, Result<Arc<Vec<Track>>, Error>) {
     let mut total = profile.counters.as_ref().and_then(|c| c.audios);
     if total == Some(0) {
-        return (total, Ok(Arc::from([])));
+        return (total, Ok(Arc::new(Vec::new())));
     }
-    let tracks = call(Method::Tracks(profile.id)).and_then(|body| {
+    let tracks = call(Method::Tracks(profile.id, 0)).and_then(|body| {
         let page_count = body
             .pointer("/response/count")
             .and_then(serde_json::Value::as_u64);
@@ -144,6 +156,57 @@ fn collection(
         Ok(list)
     });
     (total, tracks)
+}
+
+fn next_offset(offset: usize, received: usize, total: Option<u64>) -> Option<usize> {
+    // VK can omit entries inside a requested range. Advancing by the shorter
+    // response length would request the end of that range a second time.
+    let next = offset + PAGE_SIZE;
+    (received > 0 && total.map_or(received == PAGE_SIZE, |n| (next as u64) < n)).then_some(next)
+}
+
+impl Library {
+    pub fn next_request(
+        &self,
+        session: crate::auth::Session,
+        lang: &'static str,
+    ) -> Option<impl FnOnce() -> Result<Arc<Vec<Track>>, Error> + Send + 'static + use<>> {
+        let method = Method::Tracks(self.user_id, self.next?);
+        let client = self.client.clone();
+        Some(move || {
+            parse_tracks(request(
+                &client,
+                &session.access_token,
+                session.device_id.as_deref(),
+                lang,
+                method,
+            )?)
+        })
+    }
+
+    pub fn append_page(&mut self, result: Result<Arc<Vec<Track>>, Error>) {
+        let (Some(offset), Ok(tracks)) = (self.next, &mut self.tracks) else {
+            return;
+        };
+        self.page_error = None;
+        match result {
+            Err(e) => self.page_error = Some(e),
+            Ok(page) if page.is_empty() => {
+                self.next = None;
+                if self.total.is_some_and(|n| n > offset as u64) {
+                    self.page_error = Some(Error::InvalidResponse);
+                }
+            }
+            Ok(page) if page.len() == PAGE_SIZE && tracks.ends_with(&page) => {
+                self.next = None;
+                self.page_error = Some(Error::InvalidResponse);
+            }
+            Ok(page) => {
+                self.next = next_offset(offset, page.len(), self.total);
+                Arc::make_mut(tracks).extend(Arc::unwrap_or_clone(page));
+            }
+        }
+    }
 }
 
 fn build_request(
@@ -172,9 +235,12 @@ fn build_request(
             ));
             "https://api.vk.ru/method/users.get"
         }
-        Method::Tracks(owner) => {
+        Method::Tracks(owner, offset) => {
             params.push(("owner_id", owner.to_string()));
-            params.extend([("offset", "0".to_owned()), ("count", "250".to_owned())]);
+            params.extend([
+                ("offset", offset.to_string()),
+                ("count", PAGE_SIZE.to_string()),
+            ]);
             "https://api.vk.ru/method/audio.get"
         }
     };
@@ -206,7 +272,17 @@ fn request(
     if !result.status().is_success() {
         return Err(Error::Http(result.status().as_u16()));
     }
-    serde_json::from_reader(result.take(4 * 1024 * 1024)).map_err(|_| Error::InvalidResponse)
+    // Parse from memory so the JSON decoder does not read the network stream byte by byte.
+    const LIMIT: u64 = 4 * 1024 * 1024;
+    let mut bytes = Vec::new();
+    result
+        .take(LIMIT + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| Error::Unavailable)?;
+    if bytes.len() as u64 > LIMIT {
+        return Err(Error::InvalidResponse);
+    }
+    serde_json::from_slice(&bytes).map_err(|_| Error::InvalidResponse)
 }
 
 fn response(mut body: serde_json::Value) -> Result<serde_json::Value, Error> {
@@ -278,13 +354,13 @@ fn decode_avatar(bytes: &[u8]) -> Option<Arc<RenderImage>> {
     Some(Arc::new(RenderImage::new([Frame::new(pixels)])))
 }
 
-fn parse_tracks(body: serde_json::Value) -> Result<Arc<[Track]>, Error> {
+fn parse_tracks(body: serde_json::Value) -> Result<Arc<Vec<Track>>, Error> {
     let items = response(body)?
         .get_mut("items")
         .ok_or(Error::InvalidResponse)?
         .take();
     serde_json::from_value::<Vec<Track>>(items)
-        .map(Arc::from)
+        .map(Arc::new)
         .map_err(|_| Error::InvalidResponse)
 }
 
@@ -312,7 +388,7 @@ mod tests {
     #[test]
     fn profile_count_survives_an_unavailable_track_list() {
         let (total, tracks) = collection(&profile_with_count(Some(1256)), |method| match method {
-            Method::Tracks(42) => Ok(json!({"error":{"error_code":8}})),
+            Method::Tracks(42, 0) => Ok(json!({"error":{"error_code":8}})),
             _ => panic!("wrong method or owner"),
         });
         assert_eq!(total, Some(1256));
@@ -322,7 +398,7 @@ mod tests {
     #[test]
     fn a_single_item_does_not_imply_a_total_of_one() {
         let (total, tracks) = collection(&profile_with_count(None), |method| match method {
-            Method::Tracks(42) => Ok(json!({"response":{"items":[{"artist":"A","title":"B"}]}})),
+            Method::Tracks(42, 0) => Ok(json!({"response":{"items":[{"artist":"A","title":"B"}]}})),
             _ => panic!("wrong method or owner"),
         });
         assert_eq!(total, None);
@@ -338,7 +414,7 @@ mod tests {
             {"id":2,"owner_id":42,"artist":"B","title":"Two","subtitle":null}
         ]}}"#;
         let (total, tracks) = collection(&profile_with_count(None), |method| match method {
-            Method::Tracks(42) => Ok(serde_json::from_reader(body.as_bytes()).unwrap()),
+            Method::Tracks(42, 0) => Ok(serde_json::from_reader(body.as_bytes()).unwrap()),
             _ => unreachable!(),
         });
         let tracks = tracks.unwrap();
@@ -358,7 +434,7 @@ mod tests {
     #[test]
     fn nonempty_count_and_missing_items_do_not_report_an_empty_library() {
         let (total, tracks) = collection(&profile_with_count(Some(1)), |method| match method {
-            Method::Tracks(_) => Ok(json!({"response":{"items":[]}})),
+            Method::Tracks(_, _) => Ok(json!({"response":{"items":[]}})),
             _ => unreachable!(),
         });
         assert_eq!(total, Some(1));
@@ -379,6 +455,42 @@ mod tests {
     }
 
     #[test]
+    fn pages_resume_after_error_and_keep_track_order() {
+        let page = |start: usize, len: usize| {
+            parse_tracks(json!({"response":{"items":(start..start+len)
+            .map(|i|json!({"title":i.to_string(),"artist":"A","id":i})).collect::<Vec<_>>()}}))
+        };
+        let mut lib = Library {
+            client: Client::new(),
+            user_id: 42,
+            name: String::new(),
+            avatar: None,
+            total: Some(1768),
+            tracks: page(0, 250),
+            next: next_offset(0, 250, Some(1768)),
+            page_error: None,
+        };
+        lib.append_page(Err(Error::Timeout));
+        assert_eq!(lib.next, Some(250));
+        assert_eq!(lib.page_error, Some(Error::Timeout));
+        for i in (250..1768).step_by(250) {
+            assert_eq!(lib.next, Some(i));
+            lib.append_page(page(i, 250.min(1768 - i)));
+        }
+        assert_eq!(lib.next, None);
+        assert_eq!(lib.page_error, None);
+        let list = lib.tracks.as_ref().unwrap();
+        assert_eq!(list.len(), 1768);
+        assert!(list.iter().enumerate().all(|(i, t)| t.id == Some(i as i64)));
+        assert_eq!(next_offset(1750, 17, Some(1768)), None);
+        assert_eq!(next_offset(250, 249, Some(1768)), Some(500));
+        assert_eq!(next_offset(250, 10, None), None);
+        assert_eq!(next_offset(0, 250, None), Some(250));
+        assert_eq!(next_offset(0, 0, Some(1768)), None);
+        assert_eq!(next_offset(0, 250, Some(250)), None);
+    }
+
+    #[test]
     fn token_is_only_in_the_form_body_for_vk_methods() {
         let client = Client::new();
         let token = "synthetic-token+value=";
@@ -389,7 +501,7 @@ mod tests {
                 "user_ids=42&fields=photo_200%2Cphoto_max_orig%2Cphoto_100%2Ccounters",
             ),
             (
-                Method::Tracks(42),
+                Method::Tracks(42, 0),
                 "audio.get",
                 "owner_id=42&offset=0&count=250",
             ),

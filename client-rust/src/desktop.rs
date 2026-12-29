@@ -479,6 +479,12 @@ impl Desktop {
             .border_1()
             .border_color(if active { t.accent } else { t.edge })
             .cursor_text()
+            .when(active, |d| {
+                d.on_mouse_down_out(cx.listener(|a, _, _, cx| {
+                    a.desktop.nav.typing = false;
+                    cx.notify();
+                }))
+            })
             .child(icon("\u{e721}", 14.))
             .child(
                 div()
@@ -1140,6 +1146,30 @@ impl Desktop {
                 .child(match lib.total {
                     Some(total) => format!("{} / {total}", tracks.len()),
                     None => tracks.len().to_string(),
+                })
+                .when(lib.next.is_some() && lib.page_error.is_none(), |d| {
+                    d.child(div().text_color(t.accent).child(t.label(s.loading)))
+                })
+                .when(
+                    !t.small
+                        && lib.page_error.is_none()
+                        && lib.next.is_none()
+                        && lib.total.is_some_and(|n| n > tracks.len() as u64),
+                    |d| d.child(t.label(s.count_diff)),
+                )
+                .when(lib.page_error.is_some(), |d| {
+                    d.when(!t.small, |d| d.child(t.label(s.page_error))).child(
+                        t.button(s.retry)
+                            .id("retry-page")
+                            .on_click(cx.listener(|a, _, _, cx| {
+                            if matches!(&a.state,crate::State::SignedIn(lib) if lib.next.is_some())
+                            {
+                                a.load_pages(cx);
+                            } else {
+                                a.prepare(cx);
+                            }
+                        })),
+                    )
                 })
                 .when(n.page == Page::Favorites && !t.small, |d| {
                     d.child(t.label(s.local))
