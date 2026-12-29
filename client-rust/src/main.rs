@@ -102,6 +102,7 @@ impl Render for Login {
 
         div()
             .size_full()
+            .bg(rgba(if dark { 0x20202099 } else { 0xf3f3f399 }))
             .flex()
             .flex_col()
             .items_center()
@@ -182,7 +183,7 @@ impl Render for Login {
 
 fn main() {
     gpui_platform::application().run(|cx: &mut App| {
-        let bounds = Bounds::centered(None, size(px(800.), px(660.)), cx);
+        let bounds = Bounds::centered(None, size(px(1280.), px(720.)), cx);
         cx.open_window(
             WindowOptions {
                 titlebar: Some(TitlebarOptions {
@@ -191,7 +192,7 @@ fn main() {
                 }),
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 window_min_size: Some(size(px(420.), px(630.))),
-                window_background: WindowBackgroundAppearance::MicaBackdrop,
+                window_background: WindowBackgroundAppearance::Blurred,
                 ..Default::default()
             },
             |_, cx| {
