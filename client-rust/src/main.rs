@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 
 mod i18n;
+mod scramble;
 mod tray;
 
 use i18n::Language;
@@ -21,6 +22,7 @@ use windows::{
 
 struct Login {
     language: Language,
+    scramble: Option<scramble::Scramble>,
     theme_changed: Option<Instant>,
     colors: Option<UISettings>,
     code: Rc<QrCode>,
@@ -146,8 +148,15 @@ fn qr_tile(code: Rc<QrCode>) -> impl IntoElement {
 }
 
 impl Login {
-    fn content(&self, dark: bool, maximized: bool, cx: &mut Context<Self>) -> gpui::Div {
+    fn content(
+        &self,
+        dark: bool,
+        maximized: bool,
+        frame: Option<scramble::Frame>,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
         let text = self.language.strings();
+        let animated = |label| scramble::label(label, frame);
         let shade = if dark {
             UIColorType::AccentLight2
         } else {
@@ -166,7 +175,7 @@ impl Login {
                 .cursor_pointer()
                 .text_color(accent)
                 .hover(|s| s.underline())
-                .child(label)
+                .child(animated(label))
         };
         let button = |label: &'static str| {
             div()
@@ -181,7 +190,7 @@ impl Login {
                 .border_color(rgba(if dark { 0xffffff14 } else { 0x00000020 }))
                 .cursor_pointer()
                 .hover(|s| s.bg(rgba(if dark { 0xffffff1a } else { 0xffffffff })))
-                .child(label)
+                .child(animated(label))
         };
 
         div()
@@ -214,9 +223,14 @@ impl Login {
                             .text_size(px(22.))
                             .line_height(px(30.))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child(text.title),
+                            .child(animated(text.title)),
                     )
-                    .child(div().mt(px(6.)).text_color(secondary).child(text.scan))
+                    .child(
+                        div()
+                            .mt(px(6.))
+                            .text_color(secondary)
+                            .child(animated(text.scan)),
+                    )
                     .child(
                         link(if self.show_help {
                             text.hide_hint
@@ -236,7 +250,7 @@ impl Login {
                                 .mt(px(10.))
                                 .text_center()
                                 .text_color(secondary)
-                                .child(text.hint),
+                                .child(animated(text.hint)),
                         )
                     })
                     .child(
@@ -266,6 +280,7 @@ impl Login {
                         |this, _, _, cx| {
                             this.language = this.language.other();
                             let _ = this.language.save();
+                            this.scramble = Some(scramble::Scramble::new());
                             cx.notify();
                         },
                     ))),
@@ -280,7 +295,7 @@ impl Login {
                     .text_size(px(12.))
                     .line_height(px(16.))
                     .text_color(secondary)
-                    .child(text.notice),
+                    .child(animated(text.notice)),
             )
     }
 }
@@ -291,6 +306,12 @@ impl Render for Login {
             window.appearance(),
             WindowAppearance::Dark | WindowAppearance::VibrantDark
         );
+        let frame = self.scramble.as_ref().and_then(scramble::Scramble::frame);
+        if frame.is_some() {
+            window.request_animation_frame();
+        } else {
+            self.scramble = None;
+        }
         let maximized = window.is_maximized();
         let mut root = div().size_full();
         if let Some(start) = self.theme_changed {
@@ -347,7 +368,7 @@ impl Render for Login {
                             .h_full()
                             .overflow_hidden()
                             .child(
-                                self.content(theme, maximized, cx)
+                                self.content(theme, maximized, frame, cx)
                                     .absolute()
                                     .top_0()
                                     .left(-left)
@@ -359,7 +380,7 @@ impl Render for Login {
             }
             self.theme_changed = None;
         }
-        root.child(self.content(dark, maximized, cx))
+        root.child(self.content(dark, maximized, frame, cx))
     }
 }
 
@@ -390,6 +411,7 @@ fn main() {
                     .detach();
                     Login {
                         language: Language::load(),
+                        scramble: None,
                         theme_changed: None,
                         colors: system_colors(cx),
                         code: Rc::new(
