@@ -189,7 +189,8 @@ impl Login {
             .child(
                 div()
                     .w(px(368.))
-                    .p(px(30.))
+                    .px(px(30.))
+                    .py(px(if self.show_help { 14. } else { 30. }))
                     .flex()
                     .flex_col()
                     .items_center()
@@ -252,6 +253,17 @@ impl Login {
                     .id("help")
                     .mt(px(20.))
                     .on_click(|_, _, cx| cx.open_url("https://vk.com/support")),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .left(px(16.))
+                    .right(px(16.))
+                    .bottom(px(12.))
+                    .text_size(px(12.))
+                    .line_height(px(16.))
+                    .text_color(secondary)
+                    .child("Music X и MusicX+ не связаны с компанией VK и не одобрены ею."),
             )
     }
 }
