@@ -416,11 +416,13 @@ impl Desktop {
             Page::Settings => s.app,
         };
         let music = self.nav.page == Page::Music;
+        let inset = px(if t.small { 12. } else { 32. });
         let header = div()
             .flex()
             .items_center()
             .gap(px(12.))
             .mb(px(18.))
+            .when(music, |d| d.pr(inset))
             .child(
                 div()
                     .flex_1()
@@ -450,11 +452,6 @@ impl Desktop {
                             }
                         })),
                 )
-            })
-            .when(music && lib.page_error.is_none(), |d| {
-                d.child(t.button(s.refresh).id("refresh").gap(px(8.)).on_click(
-                    cx.listener(|a, _, _, cx| a.prepare(crate::library::Refresh::Full, cx)),
-                ))
             });
         let content = div()
             .flex_1()
@@ -465,7 +462,8 @@ impl Desktop {
             .top(px(12. * entry))
             .opacity(1. - entry)
             .pt(px(14.))
-            .px(px(if t.small { 12. } else { 32. }))
+            .pl(inset)
+            .when(!music, |d| d.pr(inset))
             .pb(px(if music { 8. } else { 16. }))
             .child(header)
             .when(self.session_save_error, |d| {
