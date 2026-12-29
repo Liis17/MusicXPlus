@@ -421,12 +421,9 @@ impl Desktop {
             )
             .when(music && !t.small, |d| d.child(self.search(t, s, cx)))
             .when(music, |d| {
-                d.child(
-                    t.button(s.refresh)
-                        .id("refresh")
-                        .gap(px(8.))
-                        .on_click(cx.listener(|a, _, _, cx| a.prepare(cx))),
-                )
+                d.child(t.button(s.refresh).id("refresh").gap(px(8.)).on_click(
+                    cx.listener(|a, _, _, cx| a.prepare(crate::library::Refresh::Full, cx)),
+                ))
             });
         let content = div()
             .flex_1()
@@ -638,11 +635,9 @@ impl Desktop {
                     .child(
                         row("\u{e8d6}", s.tracks, None)
                             .when_some(lib.total, |d, n| d.child(n.to_string()))
-                            .child(
-                                t.button(s.refresh)
-                                    .id("update")
-                                    .on_click(cx.listener(|a, _, _, cx| a.prepare(cx))),
-                            ),
+                            .child(t.button(s.refresh).id("update").on_click(cx.listener(
+                                |a, _, _, cx| a.prepare(crate::library::Refresh::Full, cx),
+                            ))),
                     )
                     .child(
                         row("\u{e8ac}", s.account, Some(s.local)).child(
@@ -1166,7 +1161,7 @@ impl Desktop {
                             {
                                 a.load_pages(cx);
                             } else {
-                                a.prepare(cx);
+                                a.prepare(crate::library::Refresh::Full, cx);
                             }
                         })),
                     )

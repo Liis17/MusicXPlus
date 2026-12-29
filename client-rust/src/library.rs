@@ -1,3 +1,4 @@
+use crate::cache;
 use gpui::RenderImage;
 use image::{Frame, ImageReader, Limits, imageops::FilterType};
 use reqwest::{
@@ -5,7 +6,7 @@ use reqwest::{
     blocking::{Client, Request},
     redirect::Policy,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::{
     io::{Cursor, Read},
     sync::Arc,
@@ -14,7 +15,14 @@ use std::{
 
 const PAGE_SIZE: usize = 250;
 
+#[derive(Clone, Copy, PartialEq)]
+pub enum Refresh {
+    Incremental,
+    Full,
+}
+
 pub struct Library {
+    cached: Option<cache::Snapshot>,
     client: Client,
     pub next: Option<usize>,
     pub page_error: Option<Error>,
@@ -25,14 +33,14 @@ pub struct Library {
     pub tracks: Result<Arc<Vec<Track>>, Error>,
 }
 
-#[derive(Deserialize, Clone, PartialEq)]
+#[derive(Deserialize, Serialize, Clone, PartialEq)]
 pub struct Album {
     pub title: Option<String>,
     pub id: Option<i64>,
     pub owner_id: Option<i64>,
 }
 
-#[derive(Deserialize, Clone, PartialEq)]
+#[derive(Deserialize, Serialize, Clone, PartialEq)]
 pub struct Track {
     pub id: Option<i64>,
     pub owner_id: Option<i64>,
@@ -96,6 +104,7 @@ pub fn prepare(
     user_id: Option<u64>,
     device_id: Option<&str>,
     lang: &str,
+    refresh: Refresh,
 ) -> Result<Library, Error> {
     let client = Client::builder()
         .user_agent(concat!("MusicX+/", env!("CARGO_PKG_VERSION"), " (Windows)"))
@@ -116,7 +125,13 @@ pub fn prepare(
             .as_ref()
             .ok()
             .and_then(|list| next_offset(0, list.len(), total));
-        Ok(Library {
+        let cached = if refresh == Refresh::Incremental && next.is_some() {
+            cache::load(profile.id)
+        } else {
+            None
+        };
+        let mut library = Library {
+            cached,
             client: client.clone(),
             next,
             page_error: None,
@@ -127,7 +142,9 @@ pub fn prepare(
             avatar: photo.join().ok().flatten(),
             total,
             tracks,
-        })
+        };
+        library.reuse_tail();
+        Ok(library)
     })
 }
 
@@ -166,6 +183,20 @@ fn next_offset(offset: usize, received: usize, total: Option<u64>) -> Option<usi
 }
 
 impl Library {
+    fn reuse_tail(&mut self) {
+        if self.next.is_none() {
+            self.cached = None;
+            return;
+        }
+        if let (Ok(tracks), Some(cached)) = (&mut self.tracks, &self.cached)
+            && let Some(tail) = cached.tail(self.total, tracks)
+        {
+            Arc::make_mut(tracks).extend_from_slice(tail);
+            self.next = None;
+            self.cached = None;
+        }
+    }
+
     pub fn next_request(
         &self,
         session: crate::auth::Session,
@@ -204,6 +235,7 @@ impl Library {
             Ok(page) => {
                 self.next = next_offset(offset, page.len(), self.total);
                 Arc::make_mut(tracks).extend(Arc::unwrap_or_clone(page));
+                self.reuse_tail();
             }
         }
     }
@@ -461,6 +493,7 @@ mod tests {
             .map(|i|json!({"title":i.to_string(),"artist":"A","id":i})).collect::<Vec<_>>()}}))
         };
         let mut lib = Library {
+            cached: None,
             client: Client::new(),
             user_id: 42,
             name: String::new(),

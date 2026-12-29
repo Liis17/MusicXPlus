@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 
 mod auth;
+mod cache;
 mod credentials;
 mod desktop;
 mod i18n;
@@ -135,7 +136,7 @@ impl Login {
                         let _ = credentials::save(&session);
                     }
                     this.session = Some(session);
-                    this.prepare(cx);
+                    this.prepare(library::Refresh::Incremental, cx);
                 }
                 _ => this.start_qr(false, cx),
             });
@@ -143,7 +144,20 @@ impl Login {
         cx.notify();
     }
 
+    fn save_library(lib: &library::Library, cx: &mut Context<Self>) {
+        let Ok(tracks) = &lib.tracks else { return };
+        if lib.next.is_some() || lib.page_error.is_some() {
+            return;
+        }
+        let (user_id, total, tracks) = (lib.user_id, lib.total, tracks.clone());
+        cx.spawn(async move |_, _| {
+            smol::unblock(move || cache::save(user_id, total, &tracks)).await;
+        })
+        .detach();
+    }
+
     fn signed_in(&mut self, library: library::Library, cx: &mut Context<Self>) {
+        Self::save_library(&library, cx);
         self.desktop.open(library.user_id);
         self.state = State::SignedIn(library);
         self.load_pages(cx);
@@ -177,6 +191,7 @@ impl Login {
                         return false;
                     };
                     lib.append_page(result);
+                    Self::save_library(lib, cx);
                     cx.notify();
                     lib.page_error.is_none() && lib.next.is_some()
                 }) else {
@@ -187,7 +202,7 @@ impl Login {
         cx.notify();
     }
 
-    fn prepare(&mut self, cx: &mut Context<Self>) {
+    fn prepare(&mut self, refresh: library::Refresh, cx: &mut Context<Self>) {
         self.pages = None;
         let Some(session) = self.session.as_ref() else {
             self.start_qr(false, cx);
@@ -201,7 +216,7 @@ impl Login {
         self.state = State::Preparing(Instant::now());
         self.task = Some(cx.spawn(async move |view, cx| {
             let result = smol::unblock(move || {
-                library::prepare(&token, user_id, device_id.as_deref(), lang)
+                library::prepare(&token, user_id, device_id.as_deref(), lang, refresh)
             })
             .await;
             let retry_qr = view
@@ -338,7 +353,13 @@ impl Login {
                         let user_id = session.user_id;
                         let device_id = session.device_id.clone();
                         let result = smol::unblock(move || {
-                            library::prepare(&token, user_id, device_id.as_deref(), lang)
+                            library::prepare(
+                                &token,
+                                user_id,
+                                device_id.as_deref(),
+                                lang,
+                                library::Refresh::Incremental,
+                            )
                         })
                         .await;
                         let _ = view.update(cx, |this, cx| {
@@ -732,12 +753,9 @@ impl Login {
             State::SignedIn(_) => unreachable!(),
             State::Failed(_) => card
                 .when(self.session.is_some(), |card| {
-                    card.child(
-                        button(text.retry, true)
-                            .id("retry")
-                            .mt(px(20.))
-                            .on_click(cx.listener(|this, _, _, cx| this.prepare(cx))),
-                    )
+                    card.child(button(text.retry, true).id("retry").mt(px(20.)).on_click(
+                        cx.listener(|this, _, _, cx| this.prepare(library::Refresh::Full, cx)),
+                    ))
                 })
                 .child(
                     button(text.qr_login, false)
