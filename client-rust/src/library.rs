@@ -23,7 +23,7 @@ pub enum Refresh {
 
 pub struct Library {
     cached: Option<cache::Snapshot>,
-    client: Client,
+    pub(crate) client: Client,
     pub next: Option<usize>,
     pub page_error: Option<Error>,
     pub user_id: u64,
@@ -35,6 +35,8 @@ pub struct Library {
 
 #[derive(Deserialize, Serialize, Clone, PartialEq)]
 pub struct Album {
+    #[serde(default, deserialize_with = "thumbnail")]
+    pub thumb: Option<String>,
     pub title: Option<String>,
     pub id: Option<i64>,
     pub owner_id: Option<i64>,
@@ -42,12 +44,47 @@ pub struct Album {
 
 #[derive(Deserialize, Serialize, Clone, PartialEq)]
 pub struct Track {
+    #[serde(default, deserialize_with = "thumbnail")]
+    pub thumb: Option<String>,
     pub id: Option<i64>,
     pub owner_id: Option<i64>,
     pub duration: Option<u32>,
     pub album: Option<Album>,
     pub title: String,
     pub artist: String,
+}
+
+// VK sends an object of image sizes. SQLite stores only the chosen URL.
+fn thumbnail<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    let photo = serde_json::Value::deserialize(deserializer)?;
+    let address = photo
+        .as_str()
+        .filter(|url| image_url(url).is_some())
+        .or_else(|| {
+            [
+                "photo_135",
+                "photo_68",
+                "photo_270",
+                "photo_300",
+                "photo_600",
+                "photo_1200",
+            ]
+            .into_iter()
+            .filter_map(|key| photo.get(key)?.as_str())
+            .find(|url| image_url(url).is_some())
+        });
+    Ok(address.map(str::to_owned))
+}
+
+impl Track {
+    pub fn artwork(&self) -> Option<&str> {
+        self.album
+            .as_ref()
+            .and_then(|a| a.thumb.as_deref())
+            .or(self.thumb.as_deref())
+    }
 }
 
 #[derive(Debug, PartialEq, Clone, Copy)]
@@ -116,7 +153,11 @@ pub fn prepare(
     let call = |method| request(&client, token, device_id, lang, method);
     let profile = parse_profile(call(Method::Profile(user_id))?)?;
     std::thread::scope(|scope| {
-        let photo = scope.spawn(|| profile.photos().find_map(|url| avatar(&client, url)));
+        let photo = scope.spawn(|| {
+            profile
+                .photos()
+                .find_map(|url| public_image(&client, url, 160))
+        });
         let (total, tracks) = collection(&profile, call);
         if matches!(tracks, Err(Error::InvalidToken)) {
             return Err(Error::InvalidToken);
@@ -330,10 +371,13 @@ fn response(mut body: serde_json::Value) -> Result<serde_json::Value, Error> {
         .ok_or(Error::InvalidResponse)
 }
 
-fn avatar(client: &Client, address: &str) -> Option<Arc<RenderImage>> {
+fn image_url(address: &str) -> Option<Url> {
     let url = Url::parse(address).ok()?;
     let host = url.host_str()?;
     if url.scheme() != "https"
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.port().is_some()
         || ![
             "vk.com",
             "vk.ru",
@@ -346,6 +390,11 @@ fn avatar(client: &Client, address: &str) -> Option<Arc<RenderImage>> {
     {
         return None;
     }
+    Some(url)
+}
+
+pub fn public_image(client: &Client, address: &str, size: u32) -> Option<Arc<RenderImage>> {
+    let url = image_url(address)?;
     // Fetch the public image separately. Never attach the session token to a CDN request.
     let response = client.get(url).send().ok()?;
     if !response.status().is_success() {
@@ -356,10 +405,10 @@ fn avatar(client: &Client, address: &str) -> Option<Arc<RenderImage>> {
         .take(4 * 1024 * 1024)
         .read_to_end(&mut bytes)
         .ok()?;
-    decode_avatar(&bytes)
+    decode_image(&bytes, size)
 }
 
-fn decode_avatar(bytes: &[u8]) -> Option<Arc<RenderImage>> {
+fn decode_image(bytes: &[u8], size: u32) -> Option<Arc<RenderImage>> {
     let mut reader = ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
         .ok()?;
@@ -377,7 +426,7 @@ fn decode_avatar(bytes: &[u8]) -> Option<Arc<RenderImage>> {
             side,
             side,
         )
-        .resize_exact(160, 160, FilterType::Triangle)
+        .resize_exact(size, size, FilterType::Triangle)
         .into_rgba8();
     // GPUI stores image frames in BGRA order.
     for pixel in pixels.as_chunks_mut::<4>().0 {
@@ -611,12 +660,28 @@ mod tests {
     }
 
     #[test]
+    fn artwork_prefers_album_then_track_and_survives_cache_serialization() {
+        let tracks=parse_tracks(json!({"response":{"items":[
+            {"artist":"A","title":"X","album":{"thumb":{"photo_68":"https://a.userapi.com/s.jpg","photo_135":"https://a.userapi.com/m.jpg"}},
+             "thumb":{"photo_135":"https://a.userapi.com/track.jpg"}},
+            {"artist":"A","title":"Y","album":{"thumb":null},"thumb":{"photo_135":"http://vk.com/unsafe","photo_68":"https://vk.com/cover.jpg"}},
+            {"artist":"B","title":"Z","thumb":{"photo_135":"https://vk.com.example.org/cover.jpg"}}
+        ]}})).unwrap();
+        assert_eq!(tracks[0].artwork(), Some("https://a.userapi.com/m.jpg"));
+        assert_eq!(tracks[1].artwork(), Some("https://vk.com/cover.jpg"));
+        assert_eq!(tracks[2].artwork(), None);
+        let cached: Vec<Track> =
+            serde_json::from_slice(&serde_json::to_vec(tracks.as_ref()).unwrap()).unwrap();
+        assert!(cached == *tracks);
+    }
+
+    #[test]
     fn avatar_is_bgra_and_invalid_images_fall_back() {
         let photo = image::RgbaImage::from_pixel(2, 2, image::Rgba([30, 60, 90, 255]));
         let mut png = Cursor::new(Vec::new());
         photo.write_to(&mut png, image::ImageFormat::Png).unwrap();
-        let decoded = decode_avatar(png.get_ref()).unwrap();
+        let decoded = decode_image(png.get_ref(), 160).unwrap();
         assert_eq!(&decoded.as_bytes(0).unwrap()[..4], &[90, 60, 30, 255]);
-        assert!(decode_avatar(b"not an image").is_none());
+        assert!(decode_image(b"not an image", 96).is_none());
     }
 }

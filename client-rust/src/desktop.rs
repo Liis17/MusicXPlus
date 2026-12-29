@@ -44,10 +44,12 @@ struct Navigation {
     typing: bool,
     collapsed: bool,
     language_menu: bool,
+    scroll: crate::scroll::Scroll,
 }
 type TrackKey = (i64, i64);
 #[derive(Default)]
 pub struct Desktop {
+    pub covers: crate::covers::Covers,
     nav: Navigation,
     prefs: Preferences,
     favorites: BTreeSet<TrackKey>,
@@ -124,6 +126,8 @@ impl Desktop {
     pub fn key(&mut self, event: &gpui::KeyDownEvent, cx: &mut Context<Login>) {
         let n = &mut self.nav;
         let k = &event.keystroke;
+        let old_len = n.search.len();
+        let grouped = n.group.is_some();
         if k.key == "escape" {
             if n.language_menu {
                 n.language_menu = false;
@@ -159,7 +163,16 @@ impl Desktop {
                 n.search.extend(s.chars().filter(|c| !c.is_control()));
             }
         }
+        if n.search.len() != old_len || grouped != n.group.is_some() {
+            n.scroll = Default::default();
+        }
         cx.notify();
+    }
+
+    pub fn animate_scroll(&mut self, window: &gpui::Window) {
+        if self.nav.scroll.advance() {
+            window.request_animation_frame();
+        }
     }
 }
 
@@ -419,7 +432,6 @@ impl Desktop {
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(t.label(title)),
             )
-            .when(music && !t.small, |d| d.child(self.search(t, s, cx)))
             .when(music, |d| {
                 d.child(t.button(s.refresh).id("refresh").gap(px(8.)).on_click(
                     cx.listener(|a, _, _, cx| a.prepare(crate::library::Refresh::Full, cx)),
@@ -436,9 +448,6 @@ impl Desktop {
             .rounded_tl(px(10.))
             .bg(rgba(if t.dark { 0xffffff06 } else { 0xffffff55 }))
             .child(header)
-            .when(t.small && music, |d| {
-                d.child(self.search(t, s, cx).mb(px(12.)))
-            })
             .when(self.save_error, |d| {
                 d.child(div().text_color(t.accent).child(t.label(s.storage_error)))
             })
@@ -450,7 +459,7 @@ impl Desktop {
             });
         div()
             .size_full()
-            .pt(px(32.))
+            .pt(px(crate::DESKTOP_TITLE_HEIGHT))
             .flex()
             .font_family("Segoe UI")
             .text_size(px(14.))
@@ -460,15 +469,26 @@ impl Desktop {
             .child(content)
     }
 
+    pub fn title_search(
+        &self,
+        t: Theme,
+        s: &Strings,
+        cx: &mut Context<Login>,
+    ) -> Option<gpui::AnyElement> {
+        if !matches!(self.nav.page, Page::Music | Page::Favorites) {
+            return None;
+        }
+        Some(self.search(t, s, cx).into_any_element())
+    }
+
     fn search(&self, t: Theme, s: &Strings, cx: &mut Context<Login>) -> gpui::Stateful<Div> {
         let active = self.nav.typing;
         div()
             .id("search")
             .flex()
             .items_center()
-            .h(px(34.))
-            .w(px(284.))
-            .when(t.small, |d| d.w_full())
+            .h(px(32.))
+            .w_full()
             .px(px(12.))
             .gap(px(10.))
             .rounded_full()
@@ -504,6 +524,7 @@ impl Desktop {
                         .id("clear")
                         .cursor_pointer()
                         .on_click(cx.listener(|a, _, _, cx| {
+                            a.desktop.nav.scroll = Default::default();
                             a.desktop.nav.search.clear();
                             cx.notify();
                         })),
@@ -924,6 +945,7 @@ impl Desktop {
                         .child(t.label(label))
                         .on_click(cx.listener(move |a, _, _, cx| {
                             let nav = &mut a.desktop.nav;
+                            nav.scroll = Default::default();
                             nav.tab = kind;
                             nav.group = None;
                             nav.typing = false;
@@ -950,6 +972,7 @@ impl Desktop {
                         .child(icon("\u{e72b}", 16.))
                         .child(div().truncate().child(title.clone()))
                         .on_click(cx.listener(|a, _, _, cx| {
+                            a.desktop.nav.scroll = Default::default();
                             a.desktop.nav.group = None;
                             cx.notify();
                         })),
@@ -995,9 +1018,12 @@ impl Desktop {
             let grouped = tab != Tab::Tracks && n.group.is_none();
             let compact = self.prefs.compact;
             let weak = cx.weak_entity();
+            let smooth = self.animations();
+            let covers = self.covers.clone();
+            let client = lib.client.clone();
             let list_id = (n.page as usize) * 10 + (tab as usize) * 2 + usize::from(grouped);
             body.child(
-                gpui::uniform_list(("tracks", list_id), count, move |range, _, _| {
+                gpui::uniform_list(("tracks", list_id), count, move |range, _, cx| {
                     range
                         .map(|i| {
                             let row = &rows[i];
@@ -1007,8 +1033,19 @@ impl Desktop {
                                 .as_ref()
                                 .and_then(|a| a.title.as_deref())
                                 .unwrap_or_default();
+                            let scroll_view = weak.clone();
                             let mut line = div()
                                 .id(("row", i))
+                                .when(smooth, |d| {
+                                    d.on_scroll(move |event, _, cx| {
+                                        let _ = scroll_view.update(cx, |app, cx| {
+                                            if app.desktop.nav.scroll.wheel(event.delta) {
+                                                cx.stop_propagation();
+                                                cx.notify();
+                                            }
+                                        });
+                                    })
+                                })
                                 .flex()
                                 .items_center()
                                 .w_full()
@@ -1023,17 +1060,30 @@ impl Desktop {
                             } else {
                                 track.title.clone()
                             };
-                            if !compact {
-                                line = line.child(cover(
-                                    if grouped {
-                                        &title
-                                    } else if album.is_empty() {
+                            let artist_group = grouped && tab == Tab::Artists;
+                            if !compact && artist_group {
+                                line = line.child(cover(&title, true));
+                            } else if !artist_group {
+                                let art = track
+                                    .artwork()
+                                    .and_then(|url| covers.get(url, &client, &weak, cx));
+                                if let Some(image) = art {
+                                    line = line.child(
+                                        gpui::img(image)
+                                            .size(px(if compact { 30. } else { 38. }))
+                                            .flex_shrink_0()
+                                            .rounded(px(5.)),
+                                    );
+                                } else {
+                                    let name = if album.is_empty() {
                                         &track.artist
                                     } else {
                                         album
-                                    },
-                                    grouped && tab == Tab::Artists,
-                                ));
+                                    };
+                                    line = line.child(
+                                        cover(name, false).when(compact, |d| d.size(px(30.))),
+                                    );
+                                }
                             }
                             let artist = !grouped || tab == Tab::Albums;
                             line = line.child(
@@ -1075,6 +1125,7 @@ impl Desktop {
                                     .on_click(move |_, _, cx| {
                                         let _ = view.update(cx, |a, cx| {
                                             a.desktop.nav.group = target.clone();
+                                            a.desktop.nav.scroll = Default::default();
                                             a.desktop.nav.search.clear();
                                             a.desktop.nav.typing = false;
                                             cx.notify();
@@ -1124,6 +1175,7 @@ impl Desktop {
                         })
                         .collect()
                 })
+                .track_scroll(&n.scroll.handle)
                 .w_full()
                 .flex_1()
                 .min_h_0(),

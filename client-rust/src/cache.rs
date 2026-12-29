@@ -39,9 +39,14 @@ fn read(db: &Connection, user_id: u64) -> Option<Snapshot> {
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .ok()?;
+    // Unversioned snapshots predate cover URLs. Rebuild them once instead of
+    // keeping the rest of the library without artwork after a partial refresh.
+    let (1, tracks) = serde_json::from_slice::<(u8, Vec<Track>)>(&data).ok()? else {
+        return None;
+    };
     Some(Snapshot {
         total: total.map(u64::try_from).transpose().ok()?,
-        tracks: serde_json::from_slice(&data).ok()?,
+        tracks,
     })
 }
 
@@ -53,7 +58,7 @@ pub fn save(user_id: u64, total: Option<u64>, tracks: &[Track]) {
 
 // A single statement replaces a complete snapshot atomically. Never store raw VK responses.
 fn write(db: &Connection, user_id: u64, total: Option<u64>, tracks: &[Track]) -> Option<usize> {
-    let data = serde_json::to_vec(tracks).ok()?;
+    let data = serde_json::to_vec(&(1u8, tracks)).ok()?;
     db.execute(
         "INSERT INTO libraries(user_id,total,tracks) VALUES (?1,?2,?3)
          ON CONFLICT(user_id) DO UPDATE SET total=excluded.total, tracks=excluded.tracks
@@ -107,6 +112,7 @@ mod tests {
                 id: Some(id),
                 duration: None,
                 album: None,
+                thumb: None,
                 title: "Same title".into(),
                 artist: "Same artist".into(),
             })
@@ -120,6 +126,13 @@ mod tests {
         let mut list = tracks(0..500);
         list.swap(3, 45);
         list.push(list[0].clone());
+        let legacy = serde_json::to_vec(&list).unwrap();
+        db.execute(
+            "INSERT INTO libraries(user_id,total,tracks) VALUES (4,502,?1)",
+            [legacy],
+        )
+        .unwrap();
+        assert!(read(&db, 4).is_none());
         assert_eq!(write(&db, 4, Some(502), &list), Some(1));
         assert_eq!(write(&db, 4, Some(502), &list), Some(0));
         assert_eq!(write(&db, 5, None, &tracks(2..10)), Some(1));

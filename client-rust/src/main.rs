@@ -2,6 +2,7 @@
 
 mod auth;
 mod cache;
+mod covers;
 mod credentials;
 mod desktop;
 mod i18n;
@@ -9,6 +10,7 @@ mod library;
 mod otp;
 mod qr;
 mod scramble;
+mod scroll;
 mod tray;
 
 use i18n::Language;
@@ -89,8 +91,16 @@ fn system_colors(cx: &mut Context<Login>) -> Option<UISettings> {
     Some(settings)
 }
 
-fn titlebar(maximized: bool, dark: bool) -> impl IntoElement {
+const DESKTOP_TITLE_HEIGHT: f32 = 44.;
+
+fn titlebar(window: &Window, dark: bool, search: Option<gpui::AnyElement>) -> gpui::Div {
     use WindowControlArea::{Close, Drag, Max, Min};
+    let max = window.is_maximized();
+    let width = window.viewport_size().width;
+    let field = px(360.).min(width - px(184.));
+    // Keep the search outside the draggable hitboxes and clear of all three caption buttons.
+    let left = ((width - field) * 0.5).min(width - field - px(146.));
+    let drag = || div().h_full().window_control_area(Drag);
     let control = |area, glyph: &'static str| {
         div()
             .w(px(46.))
@@ -115,14 +125,16 @@ fn titlebar(maximized: bool, dark: bool) -> impl IntoElement {
         .top_0()
         .left_0()
         .w_full()
-        .h(px(32.))
+        .h(px(DESKTOP_TITLE_HEIGHT))
         .flex()
-        .child(div().flex_1().h_full().window_control_area(Drag))
+        .items_center()
+        .when_some(search, |bar, search| {
+            bar.child(drag().w(left))
+                .child(div().w(field).child(search))
+        })
+        .child(drag().flex_1())
         .child(control(Min, "\u{e921}"))
-        .child(control(
-            Max,
-            if maximized { "\u{e923}" } else { "\u{e922}" },
-        ))
+        .child(control(Max, if max { "\u{e923}" } else { "\u{e922}" }))
         .child(control(Close, "\u{e8bb}"))
 }
 
@@ -159,6 +171,7 @@ impl Login {
 
     fn signed_in(&mut self, library: library::Library, cx: &mut Context<Self>) {
         Self::save_library(&library, cx);
+        self.desktop.covers.clear(cx);
         self.desktop.open(library.user_id);
         self.state = State::SignedIn(library);
         self.load_pages(cx);
@@ -455,6 +468,7 @@ impl Login {
         self.task = None;
         self.session = None;
         self.pages = None;
+        self.desktop.covers.clear(cx);
         self.desktop.reset();
         let _ = credentials::clear();
         self.start_qr(false, cx);
@@ -493,7 +507,6 @@ impl Login {
         frame: Option<scramble::Frame>,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
-        let maximized = window.is_maximized();
         let text = self.language.strings();
         let animated = |label| scramble::label(label, frame);
         let shade = if dark {
@@ -586,7 +599,11 @@ impl Login {
             return self
                 .desktop
                 .render(library, theme, self.language, message, detail, cx)
-                .child(titlebar(maximized, dark));
+                .child(titlebar(
+                    window,
+                    dark,
+                    self.desktop.title_search(theme, text, cx),
+                ));
         }
         let progress = |started: Instant| {
             let phase = (started.elapsed().as_secs_f32() / 1.4).fract();
@@ -740,7 +757,7 @@ impl Login {
             .text_size(px(14.))
             .line_height(px(20.))
             .text_color(rgb(if dark { 0xffffff } else { 0x191919 }))
-            .child(titlebar(maximized, dark))
+            .child(titlebar(window, dark, None).h(px(32.)))
             .child(card)
             .child(
                 div()
@@ -785,6 +802,9 @@ impl Render for Login {
             window.appearance(),
             WindowAppearance::Dark | WindowAppearance::VibrantDark
         );
+        if matches!(self.state, State::SignedIn(_)) {
+            self.desktop.animate_scroll(window);
+        }
         let frame = self.scramble.as_ref().and_then(scramble::Scramble::frame);
         if frame.is_some() || matches!(self.state, State::Preparing(_) | State::LoadingQr(_)) {
             window.request_animation_frame();
