@@ -416,9 +416,8 @@ impl Desktop {
             )
             .child(
                 button("queue", "\u{e8fd}", t, true, queue_page).on_click(cx.listener(
-                    move |a, _, _, cx| {
-                        a.desktop
-                            .navigate(if queue_page { Page::Music } else { Page::Queue });
+                    |a, _, _, cx| {
+                        a.desktop.toggle_queue();
                         cx.notify();
                     },
                 )),

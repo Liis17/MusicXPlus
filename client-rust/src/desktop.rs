@@ -86,6 +86,7 @@ pub struct Desktop {
     pub player: crate::player::Player,
     sliders: player_ui::Sliders,
     nav: Navigation,
+    before_queue: Option<Navigation>,
     collapse: Transition,
     prefs: Preferences,
     account: u64,
@@ -136,6 +137,7 @@ impl Desktop {
         self.player = Default::default();
         self.sliders = Default::default();
         self.nav = Navigation::default();
+        self.before_queue = None;
         self.collapse = Transition::default();
         self.account = 0;
     }
@@ -147,12 +149,32 @@ impl Desktop {
     }
     fn navigate(&mut self, page: Page) {
         let animate = self.nav.page != page && self.animations();
-        self.nav = Navigation {
+        let next = Navigation {
             page,
             ..Default::default()
         };
+        if page == Page::Queue {
+            if self.nav.page == Page::Queue {
+                return;
+            }
+            self.nav.end_drag();
+            self.nav.search.active = false;
+            self.nav.language_menu = false;
+            self.before_queue = Some(std::mem::replace(&mut self.nav, next));
+        } else {
+            self.nav = self
+                .before_queue
+                .take()
+                .filter(|n| n.page == page)
+                .unwrap_or(next);
+        }
         self.nav.page_entry.begin(1., 0., animate);
         self.reveal_queue_track();
+    }
+
+    fn toggle_queue(&mut self) {
+        let page = self.before_queue.as_ref().map_or(Page::Queue, |n| n.page);
+        self.navigate(page);
     }
 
     pub fn reveal_queue_track(&self) {
@@ -195,6 +217,11 @@ impl Desktop {
     }
 
     pub fn key(&mut self, event: &gpui::KeyDownEvent, cx: &mut Context<Login>) {
+        if self.nav.page == Page::Queue && event.keystroke.key == "escape" {
+            self.toggle_queue();
+            cx.notify();
+            return;
+        }
         let n = &mut self.nav;
         let k = &event.keystroke;
         let old = n.search.text.clone();
@@ -427,12 +454,6 @@ impl Desktop {
                 "\u{e8d6}",
                 if t.dark { 0x68ccff } else { 0x0078d4 },
             ))
-            .child(nav(
-                Page::Queue,
-                s.queue,
-                "\u{e8fd}",
-                if t.dark { 0xb7a1ff } else { 0x7957c6 },
-            ))
             .child(div().flex_1())
             .child(nav(
                 Page::Settings,
@@ -455,6 +476,25 @@ impl Desktop {
             .gap(px(12.))
             .mb(px(18.))
             .when(music, |d| d.pr(inset))
+            .when(queue, |d| {
+                d.child(
+                    div()
+                        .id("back-from-queue")
+                        .size(px(32.))
+                        .flex_shrink_0()
+                        .rounded(px(5.))
+                        .flex()
+                        .justify_center()
+                        .items_center()
+                        .cursor_pointer()
+                        .hover(move |d| d.bg(t.hover))
+                        .child(icon("\u{e72b}", 16.))
+                        .on_click(cx.listener(|a, _, _, cx| {
+                            a.desktop.toggle_queue();
+                            cx.notify();
+                        })),
+                )
+            })
             .child(
                 div()
                     .flex_1()
@@ -465,7 +505,26 @@ impl Desktop {
             )
             .when(queue && !self.player.queue.order.is_empty(), |d| {
                 let on = self.player.queue.shuffled;
-                d.child(
+                d.when(!t.small, |d| {
+                    let q = &self.player.queue;
+                    d.child(
+                        div()
+                            .id("reveal-current")
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .text_color(t.muted)
+                            .hover(move |d| d.text_color(t.accent))
+                            .cursor_pointer()
+                            .child(icon("\u{e995}", 15.))
+                            .child(format!("{} / {}", q.cursor + 1, q.order.len()))
+                            .on_click(cx.listener(|a, _, _, cx| {
+                                a.desktop.reveal_queue_track();
+                                cx.notify();
+                            })),
+                    )
+                })
+                .child(
                     t.button(s.shuffle)
                         .id("shuffle-queue")
                         .gap(px(8.))
@@ -1249,6 +1308,16 @@ impl Desktop {
                             .rounded(px(5.))
                             .when(i % 2 == 0, |d| d.bg(t.card.opacity(0.4)))
                             .when(active, |d| d.bg(t.accent.opacity(0.12)))
+                            .when(queue && !t.small, |d| {
+                                d.child(
+                                    div()
+                                        .w(px(38.))
+                                        .text_center()
+                                        .text_size(px(13.))
+                                        .text_color(if active { t.accent } else { t.muted })
+                                        .child((i + 1).to_string()),
+                                )
+                            })
                             .hover(move |d| d.bg(t.hover));
                         let title = if grouped {
                             group(track, tab).unwrap().1
@@ -1384,6 +1453,28 @@ impl Desktop {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn queue_returns_to_the_previous_tab_search_and_scroll_without_changing_playback() {
+        let mut d = Desktop::default();
+        d.select_tab(Tab::Albums);
+        d.nav.search.text = "альбом".into();
+        d.nav.search.active = true;
+        let list = d.nav.scroll.handle.0.clone();
+        d.toggle_queue();
+        assert!(d.nav.page == Page::Queue && d.nav.search.text.is_empty());
+        d.player.queue.shuffle(true);
+        d.toggle_queue();
+        assert!(d.nav.page == Page::Music && d.nav.tab == Tab::Albums);
+        assert_eq!(d.nav.search.text, "альбом");
+        assert!(!d.nav.search.active && d.player.queue.shuffled);
+        assert!(std::rc::Rc::ptr_eq(&d.nav.scroll.handle.0, &list));
+        d.toggle_queue();
+        d.navigate(Page::Settings);
+        d.toggle_queue();
+        d.toggle_queue();
+        assert!(d.nav.page == Page::Settings);
+    }
 
     #[test]
     fn sidebar_reverses_from_visible_width_across_page_changes() {
