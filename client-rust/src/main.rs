@@ -126,7 +126,11 @@ impl Login {
         self.task = Some(cx.spawn(async move |view, cx| {
             let saved = smol::unblock(credentials::load).await;
             let _ = view.update(cx, |this, cx| match saved {
-                Ok(Some(session)) => {
+                Ok(Some(mut session)) => {
+                    if session.device_id.is_none() {
+                        session.device_id = Some(format!("{:016x}", fastrand::u64(..)));
+                        let _ = credentials::save(&session);
+                    }
                     this.session = Some(session);
                     this.prepare(cx);
                 }
@@ -143,11 +147,15 @@ impl Login {
         };
         let token = session.access_token.clone();
         let user_id = session.user_id;
+        let device_id = session.device_id.clone();
         let lang = self.language.code();
         self.task = None;
         self.state = State::Preparing(Instant::now());
         self.task = Some(cx.spawn(async move |view, cx| {
-            let result = smol::unblock(move || library::prepare(&token, user_id, lang)).await;
+            let result = smol::unblock(move || {
+                library::prepare(&token, user_id, device_id.as_deref(), lang)
+            })
+            .await;
             let retry_qr = view
                 .update(cx, |this, cx| {
                     match result {
@@ -278,8 +286,11 @@ impl Login {
                         let _ = smol::unblock(move || credentials::save(&to_save)).await;
                         let token = session.access_token.clone();
                         let user_id = session.user_id;
-                        let result =
-                            smol::unblock(move || library::prepare(&token, user_id, lang)).await;
+                        let device_id = session.device_id.clone();
+                        let result = smol::unblock(move || {
+                            library::prepare(&token, user_id, device_id.as_deref(), lang)
+                        })
+                        .await;
                         let _ = view.update(cx, |this, cx| {
                             this.state = match result {
                                 Ok(library) => State::SignedIn(library),

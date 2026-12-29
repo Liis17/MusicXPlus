@@ -74,7 +74,12 @@ fn parse_profile(body: serde_json::Value) -> Result<Profile, Error> {
     Ok(profile)
 }
 
-pub fn prepare(token: &str, user_id: Option<u64>, lang: &str) -> Result<Library, Error> {
+pub fn prepare(
+    token: &str,
+    user_id: Option<u64>,
+    device_id: Option<&str>,
+    lang: &str,
+) -> Result<Library, Error> {
     let client = Client::builder()
         .user_agent(concat!("MusicX+/", env!("CARGO_PKG_VERSION"), " (Windows)"))
         .timeout(Duration::from_secs(12))
@@ -82,7 +87,7 @@ pub fn prepare(token: &str, user_id: Option<u64>, lang: &str) -> Result<Library,
         .redirect(Policy::none())
         .build()
         .map_err(|_| Error::Unavailable)?;
-    let call = |method| request(&client, token, lang, method);
+    let call = |method| request(&client, token, device_id, lang, method);
     let profile = parse_profile(call(Method::Profile(user_id))?)?;
     std::thread::scope(|scope| {
         let photo = scope.spawn(|| profile.photos().find_map(|url| avatar(&client, url)));
@@ -131,14 +136,18 @@ fn collection(
 fn build_request(
     client: &Client,
     token: &str,
+    device_id: Option<&str>,
     lang: &str,
     method: Method,
 ) -> Result<Request, Error> {
     let mut params = vec![
         ("access_token", token.to_owned()),
-        ("v", "5.291".to_owned()),
+        ("v", crate::auth::API_VERSION.to_owned()),
         ("lang", lang.to_owned()),
     ];
+    if let Some(device_id) = device_id {
+        params.push(("device_id", device_id.to_owned()));
+    }
     let url = match method {
         Method::Profile(user_id) => {
             if let Some(user_id) = user_id {
@@ -156,8 +165,7 @@ fn build_request(
             "https://api.vk.ru/method/audio.get"
         }
     };
-    client
-        .post(url)
+    crate::auth::api_headers(client.post(url))
         .form(&params)
         .build()
         .map_err(|_| Error::Unavailable)
@@ -166,11 +174,12 @@ fn build_request(
 fn request(
     client: &Client,
     token: &str,
+    device_id: Option<&str>,
     lang: &str,
     method: Method,
 ) -> Result<serde_json::Value, Error> {
     let result = client
-        .execute(build_request(client, token, lang, method)?)
+        .execute(build_request(client, token, device_id, lang, method)?)
         .map_err(|e| {
             if e.is_timeout() {
                 Error::Timeout
@@ -372,18 +381,29 @@ mod tests {
                 "owner_id=42&offset=0&count=250",
             ),
         ] {
-            let req = build_request(&client, token, "en", method).unwrap();
+            let req = build_request(&client, token, Some("device"), "en", method).unwrap();
             assert_eq!(req.method(), reqwest::Method::POST);
             assert_eq!(
                 req.url().as_str(),
                 format!("https://api.vk.ru/method/{path}")
             );
             assert!(!req.headers().contains_key("authorization"));
+            assert!(
+                req.headers()["user-agent"]
+                    .to_str()
+                    .unwrap()
+                    .starts_with("VKAndroidApp/")
+            );
+            assert_eq!(req.headers()["x-vk-android-client"], "new");
+            assert_eq!(req.headers()["referer"], "https://id.vk.ru/");
+            assert_eq!(req.headers()["origin"], "https://id.vk.ru");
             let body = req.body().unwrap().as_bytes().unwrap();
             assert_eq!(
                 body,
-                format!("access_token=synthetic-token%2Bvalue%3D&v=5.291&lang=en&{params}")
-                    .as_bytes()
+                format!(
+                    "access_token=synthetic-token%2Bvalue%3D&v=5.291&lang=en&device_id=device&{params}"
+                )
+                .as_bytes()
             );
         }
     }

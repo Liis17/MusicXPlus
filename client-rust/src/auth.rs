@@ -1,5 +1,5 @@
 use reqwest::{
-    blocking::{Client, Response},
+    blocking::{Client, RequestBuilder, Response},
     redirect::Policy,
 };
 use serde::{Deserialize, Serialize};
@@ -8,8 +8,29 @@ use std::io::Read;
 use std::sync::Mutex;
 use std::time::Duration;
 
-const API_VERSION: &str = "5.280";
-const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/58.0.3029.110 Safari/537.3";
+pub(crate) const API_VERSION: &str = "5.291";
+const QR_API_VERSION: &str = "5.280";
+const VK_ANDROID_USER_AGENT: &str =
+    "VKAndroidApp/8.154-99999 (Android 14; SDK 34; arm64-v8a; SM-A546B; ru; 1080x2340)";
+const BROWSER_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/58.0.3029.110 Safari/537.3";
+
+pub fn api_headers(request: RequestBuilder) -> RequestBuilder {
+    request
+        .header("User-Agent", VK_ANDROID_USER_AGENT)
+        .header("X-VK-Android-Client", "new")
+        .header("Referer", "https://id.vk.ru/")
+        .header("Origin", "https://id.vk.ru")
+        .header("Sec-Fetch-Mode", "cors")
+        .header("Sec-Fetch-Dest", "empty")
+        .header("Sec-Fetch-Site", "same-site")
+        .header("Sec-Ch-Ua-Platform", "\"Android\"")
+        .header("Sec-Ch-Ua-Mobile", "?1")
+        .header(
+            "Sec-Ch-Ua",
+            "\"Chromium\";v=\"122\", \"Not(A:Brand\";v=\"24\", \"Android WebView\";v=\"122\"",
+        )
+        .header("X-Quic", "1")
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
@@ -24,6 +45,8 @@ pub enum Error {
 pub struct Session {
     pub access_token: String,
     pub user_id: Option<u64>,
+    #[serde(default)]
+    pub device_id: Option<String>,
 }
 
 #[derive(Clone)]
@@ -70,7 +93,6 @@ impl Auth {
             .timeout(Duration::from_secs(15))
             .no_proxy()
             .redirect(Policy::none())
-            .user_agent(USER_AGENT)
             .build()
             .map_err(|_| Error::Network)?;
         let device_id = format!("{:016x}", fastrand::u64(..));
@@ -86,21 +108,23 @@ impl Auth {
     pub fn start_qr(&self, force_regenerate: bool) -> Result<Qr, Error> {
         let token = self.anonymous_token()?;
         let client_id = &self.client_id;
-        let response = self
-            .client
-            .post(format!(
-                "https://api.vk.ru/method/auth.getAuthCode?v={API_VERSION}&client_id={client_id}"
-            ))
-            .form(&[
-                ("anonymous_token", token.as_str()),
-                ("device_name", "MusicX+ on Windows"),
-                ("auth_code_flow", "0"),
-                ("verification_hash", ""),
-                ("force_regenerate", if force_regenerate { "1" } else { "0" }),
-                ("is_switcher_flow", ""),
-            ])
-            .send()
-            .map_err(request_error)?;
+        let force_regenerate = if force_regenerate { "1" } else { "0" };
+        let response = api_headers(self.client.post(format!(
+            "https://api.vk.ru/method/auth.getAuthCode?v={QR_API_VERSION}&client_id={client_id}"
+        )))
+        .form(&[
+            ("anonymous_token", token.as_str()),
+            ("device_name", "MusicX+ on Windows"),
+            ("auth_code_flow", "0"),
+            ("verification_hash", ""),
+            ("force_regenerate", force_regenerate),
+            ("is_switcher_flow", ""),
+            ("v", QR_API_VERSION),
+            ("lang", "ru"),
+            ("device_id", self.device_id.as_str()),
+        ])
+        .send()
+        .map_err(request_error)?;
         let body = api_response(response)?;
         let auth_hash = string(&body, "auth_hash")?;
         let auth_id = body
@@ -130,18 +154,19 @@ impl Auth {
     pub fn poll(&self, qr: &Qr) -> Result<Poll, Error> {
         let token = self.anonymous_token()?;
         let client_id = &self.client_id;
-        let response = self
-            .client
-            .post(format!(
-                "https://api.vk.ru/method/auth.checkAuthCode?v={API_VERSION}&client_id={client_id}"
-            ))
-            .form(&[
-                ("auth_hash", qr.auth_hash.as_str()),
-                ("web_auth", "1"),
-                ("anonymous_token", token.as_str()),
-            ])
-            .send()
-            .map_err(request_error)?;
+        let response = api_headers(self.client.post(format!(
+            "https://api.vk.ru/method/auth.checkAuthCode?v={QR_API_VERSION}&client_id={client_id}"
+        )))
+        .form(&[
+            ("auth_hash", qr.auth_hash.as_str()),
+            ("web_auth", "1"),
+            ("anonymous_token", token.as_str()),
+            ("v", QR_API_VERSION),
+            ("lang", "ru"),
+            ("device_id", self.device_id.as_str()),
+        ])
+        .send()
+        .map_err(request_error)?;
         let body = api_response(response)?;
         let status = body
             .get("status")
@@ -167,6 +192,7 @@ impl Auth {
                 Ok(Poll::Confirmed(Session {
                     access_token,
                     user_id,
+                    device_id: Some(self.device_id.clone()),
                 }))
             }
             4 => Ok(Poll::Expired),
@@ -178,18 +204,19 @@ impl Auth {
     pub fn validate(&self, qr: &Qr, code: &str) -> Result<bool, Error> {
         let token = self.anonymous_token()?;
         let client_id = &self.client_id;
-        let response = self
-            .client
-            .post(format!(
-                "https://api.vk.ru/method/auth.validateAuthCode?v={API_VERSION}&client_id={client_id}"
-            ))
-            .form(&[
-                ("auth_hash", qr.auth_hash.as_str()),
-                ("validation_code", code),
-                ("access_token", token.as_str()),
-            ])
-            .send()
-            .map_err(request_error)?;
+        let response = api_headers(self.client.post(format!(
+            "https://api.vk.ru/method/auth.validateAuthCode?v={QR_API_VERSION}&client_id={client_id}"
+        )))
+        .form(&[
+            ("auth_hash", qr.auth_hash.as_str()),
+            ("validation_code", code),
+            ("access_token", token.as_str()),
+            ("v", QR_API_VERSION),
+            ("lang", "ru"),
+            ("device_id", self.device_id.as_str()),
+        ])
+        .send()
+        .map_err(request_error)?;
         let body = api_response(response)?;
         let status = body
             .get("status")
@@ -207,9 +234,7 @@ impl Auth {
         if let Some(token) = cached.as_ref() {
             return Ok(token.clone());
         }
-        let response = self
-            .client
-            .post("https://api.vk.ru/oauth/get_anonym_token")
+        let response = api_headers(self.client.post("https://api.vk.ru/oauth/get_anonym_token"))
             .form(&[
                 ("client_id", self.client_id.as_str()),
                 ("api_id", self.client_id.as_str()),
@@ -217,7 +242,7 @@ impl Auth {
                 ("device_id", self.device_id.as_str()),
                 ("https", "true"),
                 ("lang", "ru"),
-                ("v", API_VERSION),
+                ("v", QR_API_VERSION),
             ])
             .send()
             .map_err(request_error)?;
@@ -240,6 +265,7 @@ impl Auth {
         let request = self
             .client
             .post("https://login.vk.ru/?act=connect_code_auth")
+            .header("User-Agent", BROWSER_USER_AGENT)
             .header("Origin", "https://id.vk.ru")
             .form(&[
                 ("token", token),
@@ -371,6 +397,7 @@ mod tests {
         let session = Session {
             access_token: "vk1.a.secret".into(),
             user_id: Some(42),
+            device_id: Some("device".into()),
         };
         let encoded = serde_json::to_vec(&session).unwrap();
         let decoded: Session = serde_json::from_slice(&encoded).unwrap();
