@@ -1,4 +1,4 @@
-use crate::library::{Track, TrackSource};
+use crate::library::{Track, TrackSource, same_tracks};
 use std::sync::Arc;
 
 // Keep a snapshot of the list the listener picked. Searching or changing tabs
@@ -79,6 +79,12 @@ impl Queue {
         if !self.follows(source) || tracks.len() <= self.tracks.len() {
             return;
         }
+        // Reopening the same playlist can return a new order. The running
+        // player and its queue must still refer to the original occurrences.
+        if !same_tracks(&self.tracks, &tracks[..self.tracks.len()]) {
+            self.detach();
+            return;
+        }
         self.order.extend(self.tracks.len()..tracks.len());
         self.tracks = tracks.clone();
         if self.shuffled {
@@ -121,6 +127,22 @@ mod tests {
         assert_eq!(q.order[q.cursor], current);
         assert!(!q.select(5));
         assert!(q.select(4) && !q.has_next());
+    }
+
+    #[test]
+    fn reloading_a_changed_playlist_keeps_the_playing_snapshot() {
+        let source = TrackSource::Playlist(crate::library::PlaylistId {
+            owner_id: 2,
+            id: 5,
+            access_key: None,
+        });
+        let mut q = Queue::default();
+        q.start(tracks(2), source.clone(), vec![0, 1], 0, true);
+        let mut updated = tracks(3);
+        Arc::make_mut(&mut updated)[0].id = Some(17);
+        q.extend(&source, &updated);
+        assert_eq!(q.current().unwrap().id, Some(9));
+        assert_eq!(q.order, [0, 1]);
     }
 
     #[test]
