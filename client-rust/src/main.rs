@@ -62,7 +62,6 @@ enum State {
     Otp {
         auth: Arc<auth::Auth>,
         qr: auth::Qr,
-        image: Arc<gpui::RenderImage>,
         expires: Instant,
         code: otp::Code,
         error: bool,
@@ -388,51 +387,41 @@ impl Login {
             };
             let expires = Instant::now() + Duration::from_secs(qr.expires_in.max(30));
             let _ = view.update(cx, |this, cx| {
-                this.start_poll(auth, qr, image, expires, cx);
+                this.state = State::Qr { image };
+                this.start_poll(auth, qr, expires, false, cx);
             });
         }));
         cx.notify();
     }
 
+    // Leaves the state alone: an accepted code keeps its screen until VK confirms the sign-in.
     fn start_poll(
         &mut self,
         auth: Arc<auth::Auth>,
         qr: auth::Qr,
-        image: Arc<gpui::RenderImage>,
         expires: Instant,
+        code_accepted: bool,
         cx: &mut Context<Self>,
     ) {
-        self.task = None;
-        self.state = State::Qr {
-            image: image.clone(),
-        };
         self.task = Some(cx.spawn(async move |view, cx| {
             let mut failures = 0;
+            let mut wait = !code_accepted;
             loop {
-                smol::unblock(|| std::thread::sleep(Duration::from_secs(2))).await;
+                if wait {
+                    smol::unblock(|| std::thread::sleep(Duration::from_secs(2))).await;
+                }
+                wait = true;
                 let poll_auth = auth.clone();
                 let poll_qr = qr.clone();
                 let poll = smol::unblock(move || poll_auth.poll(&poll_qr)).await;
                 match poll {
-                    Ok(auth::Poll::Waiting) => {
-                        failures = 0;
-                        if Instant::now() >= expires {
-                            let _ = view.update(cx, |this, cx| {
-                                this.state = State::Expired;
-                                cx.notify();
-                            });
-                            break;
-                        }
-                    }
-                    Ok(auth::Poll::Scanned) => {
+                    Ok(auth::Poll::Scanned) if !code_accepted => {
                         let state_auth = auth.clone();
                         let state_qr = qr.clone();
-                        let state_image = image.clone();
                         let _ = view.update(cx, |this, cx| {
                             this.state = State::Otp {
                                 auth: state_auth,
                                 qr: state_qr,
-                                image: state_image,
                                 expires,
                                 code: otp::Code::default(),
                                 error: false,
@@ -441,6 +430,17 @@ impl Login {
                             cx.notify();
                         });
                         break;
+                    }
+                    // VK may still report the scan right after accepting the code.
+                    Ok(auth::Poll::Waiting | auth::Poll::Scanned) => {
+                        failures = 0;
+                        if Instant::now() >= expires {
+                            let _ = view.update(cx, |this, cx| {
+                                this.state = State::Expired;
+                                cx.notify();
+                            });
+                            break;
+                        }
                     }
                     Ok(auth::Poll::Expired) => {
                         let _ = view.update(cx, |this, cx| {
@@ -481,11 +481,10 @@ impl Login {
             self.search_vk(cx);
             return;
         }
-        let (auth, qr, image, expires, code) = match &mut self.state {
+        let (auth, qr, expires, code) = match &mut self.state {
             State::Otp {
                 auth,
                 qr,
-                image,
                 expires,
                 code,
                 error,
@@ -497,7 +496,7 @@ impl Login {
                 let Some(value) = code.value() else { return };
                 *submitting = true;
                 *error = false;
-                (auth.clone(), qr.clone(), image.clone(), *expires, value)
+                (auth.clone(), qr.clone(), *expires, value)
             }
             _ => return,
         };
@@ -508,7 +507,7 @@ impl Login {
             match accepted {
                 Ok(true) => {
                     let _ = view.update(cx, |this, cx| {
-                        this.start_poll(auth, qr, image, expires, cx);
+                        this.start_poll(auth, qr, expires, true, cx);
                     });
                 }
                 _ => {
@@ -681,6 +680,9 @@ impl Login {
             State::QrError => text.qr_error,
             State::QrNotConfigured => text.qr_not_configured,
             State::Otp { error: true, .. } => text.code_error,
+            State::Otp {
+                submitting: true, ..
+            } => text.code_confirming,
             State::Otp { .. } => text.code_hint,
             State::SessionReadError => text.session_read_error,
             State::SessionClearError => text.session_clear_error,
