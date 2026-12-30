@@ -1,6 +1,7 @@
 use crate::{
     Login, State,
     audio::{self, Action, Engine, Event},
+    cache,
     library::{self, Track, matching_track},
     loudness::{self, Loudness},
     media_cache::{self, Location, Source},
@@ -190,6 +191,35 @@ impl Player {
             self.sync();
         }
         false
+    }
+
+    // Show the last played track after a restart without starting it.
+    pub fn restore(&mut self, track: Track, library: Option<&Arc<Vec<Track>>>) {
+        let found = library.and_then(|tracks| {
+            let index = tracks.iter().position(|t| t.key() == track.key())?;
+            Some((tracks.clone(), index))
+        });
+        if let Some((tracks, index)) = found {
+            let order = (0..tracks.len()).collect();
+            self.queue.start(
+                tracks,
+                library::TrackSource::Library,
+                order,
+                Some(index),
+                true,
+            );
+        } else {
+            // Links are not stored. A search by name returns a fresh one for the same ID.
+            let query = format!("{} {}", track.artist, track.title);
+            self.queue.start(
+                Arc::new(vec![track]),
+                library::TrackSource::Search(query),
+                vec![0],
+                Some(0),
+                false,
+            );
+        }
+        self.duration = self.queue.current().and_then(|t| t.duration).unwrap_or(0) as f64;
     }
 
     fn begin(&mut self) {
@@ -573,6 +603,12 @@ impl Login {
                     p.seek(p.resume);
                 }
                 p.set_playing(p.want_play, cx);
+                if let (State::SignedIn(lib), Some(track)) = (&self.state, p.queue.current())
+                    && track.key().is_some()
+                {
+                    let (user, track) = (lib.user_id, track.clone());
+                    smol::unblock(move || cache::save_last_track(user, &track)).detach();
+                }
             }
             Event::Ended(g) if g == p.generation => {
                 if p.queue.has_next() {
@@ -743,6 +779,31 @@ mod tests {
                 Attempt::Refresh
             ]
         ));
+    }
+
+    #[test]
+    fn restored_track_is_shown_without_playing() {
+        let rows: Vec<Track> = serde_json::from_str(
+            r#"[
+            {"owner_id":1,"id":1,"artist":"A","title":"One","duration":10},
+            {"owner_id":1,"id":2,"artist":"A","title":"Two","duration":20},
+            {"owner_id":1,"id":3,"artist":"A","title":"Three","duration":30}
+        ]"#,
+        )
+        .unwrap();
+        let library = Arc::new(rows[..2].to_vec());
+        let mut p = Player::default();
+        p.restore(rows[1].clone(), Some(&library));
+        assert_eq!((p.queue.order.as_slice(), p.queue.cursor), (&[0, 1][..], 1));
+        assert!(p.queue.follows(&library::TrackSource::Library));
+        assert!(p.phase == Phase::Idle && !p.playing() && p.duration == 20.);
+        assert_eq!(p.window_title(), "MusicX+");
+
+        let mut p = Player::default();
+        p.restore(rows[2].clone(), Some(&library));
+        assert!(p.queue.current() == Some(&rows[2]) && p.queue.order.len() == 1);
+        assert!(p.queue.source == library::TrackSource::Search("A Three".into()));
+        assert_eq!(p.duration, 30.);
     }
 
     #[test]

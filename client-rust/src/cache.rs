@@ -21,11 +21,13 @@ fn open() -> Option<Connection> {
 
 fn init(db: &Connection) -> Option<()> {
     db.busy_timeout(Duration::from_millis(500)).ok()?;
-    db.execute(
+    db.execute_batch(
         "CREATE TABLE IF NOT EXISTS libraries (
             user_id INTEGER PRIMARY KEY, total INTEGER, tracks BLOB NOT NULL
-        )",
-        [],
+        );
+        CREATE TABLE IF NOT EXISTS last_tracks (
+            user_id INTEGER PRIMARY KEY, track BLOB NOT NULL
+        );",
     )
     .ok()?;
     Some(())
@@ -69,6 +71,39 @@ fn write(db: &Connection, user_id: u64, total: Option<u64>, tracks: &[Track]) ->
             i64::try_from(user_id).ok()?,
             total.map(i64::try_from).transpose().ok()?,
             data,
+        ),
+    )
+    .ok()
+}
+
+pub fn last_track(user_id: u64) -> Option<Track> {
+    read_last(&open()?, user_id)
+}
+
+fn read_last(db: &Connection, user_id: u64) -> Option<Track> {
+    let data: Vec<u8> = db
+        .query_row(
+            "SELECT track FROM last_tracks WHERE user_id = ?1",
+            [i64::try_from(user_id).ok()?],
+            |row| row.get(0),
+        )
+        .ok()?;
+    serde_json::from_slice(&data).ok()
+}
+
+pub fn save_last_track(user_id: u64, track: &Track) {
+    if let Some(db) = open() {
+        let _ = write_last(&db, user_id, track);
+    }
+}
+
+fn write_last(db: &Connection, user_id: u64, track: &Track) -> Option<usize> {
+    db.execute(
+        "INSERT INTO last_tracks(user_id,track) VALUES (?1,?2)
+         ON CONFLICT(user_id) DO UPDATE SET track=excluded.track",
+        (
+            i64::try_from(user_id).ok()?,
+            serde_json::to_vec(track).ok()?,
         ),
     )
     .ok()
@@ -178,6 +213,19 @@ mod tests {
         db.execute("UPDATE libraries SET tracks=x'FF' WHERE user_id=5", [])
             .unwrap();
         assert!(read(&db, 5).is_none());
+    }
+
+    #[test]
+    fn last_track_is_replaced_and_kept_per_account() {
+        let db = Connection::open_in_memory().unwrap();
+        init(&db).unwrap();
+        let list = tracks(0..3);
+        assert!(read_last(&db, 4).is_none());
+        write_last(&db, 4, &list[0]).unwrap();
+        write_last(&db, 4, &list[1]).unwrap();
+        write_last(&db, 5, &list[2]).unwrap();
+        assert!(read_last(&db, 4).unwrap() == list[1]);
+        assert!(read_last(&db, 5).unwrap() == list[2]);
     }
 
     #[test]

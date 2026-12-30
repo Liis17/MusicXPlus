@@ -234,10 +234,21 @@ impl Login {
         .detach();
     }
 
-    fn signed_in(&mut self, library: library::Library, cx: &mut Context<Self>) {
+    fn signed_in(
+        &mut self,
+        library: library::Library,
+        last: Option<library::Track>,
+        cx: &mut Context<Self>,
+    ) {
         Self::save_library(&library, cx);
         self.desktop.covers.clear(cx);
         self.desktop.open(library.user_id);
+        let player = &mut self.desktop.player;
+        if let Some(track) = last
+            && player.queue.current().is_none()
+        {
+            player.restore(track, library.tracks.as_ref().ok());
+        }
         self.state = State::SignedIn(library);
         self.load_pages(cx);
     }
@@ -347,9 +358,13 @@ impl Login {
             }) else {
                 return;
             };
-            let library = smol::unblock(move || profile.load(&current, lang, refresh)).await;
+            let (library, last) = smol::unblock(move || {
+                let last = cache::last_track(profile.user_id());
+                (profile.load(&current, lang, refresh), last)
+            })
+            .await;
             let _ = view.update(cx, |this, cx| {
-                this.signed_in(library, cx);
+                this.signed_in(library, last, cx);
                 cx.notify();
             });
         }));
