@@ -10,6 +10,7 @@ use crate::{
 use crate::{
     State,
     audio::{self, Engine, Event},
+    audio_bands::BANDS,
     cache,
     loudness::{self, Loudness},
     media_cache::Location,
@@ -169,6 +170,19 @@ impl Player {
             .or(track.large_thumb.as_deref())
             .or_else(|| refreshed.and_then(Track::artwork))
             .or_else(|| track.artwork())
+    }
+
+    // False for a stream, which goes past the equalizer.
+    #[cfg(windows)]
+    pub fn plays_file(&self) -> bool {
+        self.file.is_some()
+    }
+
+    #[cfg(windows)]
+    pub fn equalize(&mut self, gains: &[f64; BANDS]) {
+        if let Some(engine) = &mut self.engine {
+            engine.equalizer(gains);
+        }
     }
 
     #[cfg(windows)]
@@ -633,6 +647,7 @@ impl Login {
                         p.file = file.filter(|_| engine.plays_file());
                         p.loudness = loudness;
                         this.apply_normalization(cx);
+                        this.desktop.apply_equalizer();
                         true
                     }
                     Err(reason) => {

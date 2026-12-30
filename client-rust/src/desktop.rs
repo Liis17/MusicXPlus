@@ -27,6 +27,8 @@ mod catalog;
 mod collection_grid;
 #[path = "dialog.rs"]
 pub(crate) mod dialog;
+#[path = "equalizer.rs"]
+mod equalizer;
 #[path = "like.rs"]
 mod like;
 #[path = "player_ui.rs"]
@@ -65,6 +67,8 @@ struct Preferences {
     volume: f64,
     unmuted: f64,
     normalize: bool,
+    // Decibels of each band.
+    equalizer: [f64; crate::audio_bands::BANDS],
     #[cfg(windows)]
     tray_icon: tray::IconStyle,
 }
@@ -79,6 +83,7 @@ impl Default for Preferences {
             volume: 0.75,
             unmuted: 0.75,
             normalize: false,
+            equalizer: Default::default(),
             #[cfg(windows)]
             tray_icon: Default::default(),
         }
@@ -154,6 +159,7 @@ pub struct Desktop {
     collapse: Transition,
     queue: Transition,
     queue_scroll: crate::scroll::Scroll,
+    equalizer: Transition,
     small_window: bool,
     account_menu: bool,
     prefs: Preferences,
@@ -210,6 +216,24 @@ impl Login {
         self.desktop.prefs.volume = self.desktop.player.volume;
         self.desktop.prefs.unmuted = self.desktop.player.unmuted;
         self.save_later(cx);
+    }
+
+    fn pointer_moved(&mut self, event: &gpui::MouseMoveEvent, cx: &mut Context<Self>) {
+        if self.desktop.sliders.dragging() {
+            self.drag_slider(event.position, event.pressed_button.is_none(), cx);
+            return;
+        }
+        let queue = &mut self.desktop.queue_scroll;
+        let nav = &mut self.desktop.nav;
+        if event.pressed_button != Some(gpui::MouseButton::Left) {
+            nav.end_drag();
+            queue.end_drag();
+        } else if nav.search.selecting {
+            nav.search.pointer(event.position.x, true);
+            cx.notify();
+        } else if nav.scroll.drag(event.position.y) || queue.drag(event.position.y) {
+            cx.notify();
+        }
     }
 
     // Resizing and slider drags change preferences on every mouse move.
@@ -275,6 +299,7 @@ impl Desktop {
         self.collapse = Transition::default();
         self.queue = Transition::default();
         self.queue_scroll = Default::default();
+        self.equalizer = Transition::default();
         self.account_menu = false;
         self.account = 0;
     }
@@ -343,17 +368,21 @@ impl Desktop {
             cx.notify();
             return;
         }
-        if event.keystroke.key == "escape"
-            && self.queue_open()
-            && (self.small_window
-                || self.nav.menu.is_none()
-                    && self.nav.group.is_none()
-                    && !self.nav.search.active
-                    && self.nav.search.text.is_empty())
-        {
-            self.show_queue(false);
-            cx.notify();
-            return;
+        if event.keystroke.key == "escape" {
+            let idle = self.nav.menu.is_none()
+                && self.nav.group.is_none()
+                && !self.nav.search.active
+                && self.nav.search.text.is_empty();
+            let equalizer = idle && self.equalizer_open();
+            if equalizer || self.queue_open() && (self.small_window || idle) {
+                if equalizer {
+                    self.show_equalizer(false);
+                } else {
+                    self.show_queue(false);
+                }
+                cx.notify();
+                return;
+            }
         }
         let n = &mut self.nav;
         let k = &event.keystroke;
@@ -389,6 +418,7 @@ impl Desktop {
         moving |= self.queue_scroll.advance();
         moving |= self.collapse.advance(now, 0.21);
         moving |= self.queue.advance(now, 0.21);
+        moving |= self.equalizer.advance(now, 0.21);
         moving |= self.nav.page_entry.advance(now, 0.18);
         moving |= self.nav.tab_entry.advance(now, 0.16);
         let backwards = self.player.origin == crate::player::PlayFrom::Previous;
@@ -687,17 +717,21 @@ impl Desktop {
             .rounded_tl(px(10.))
             .bg(rgba(if t.dark { 0xffffff06 } else { 0xffffff55 }))
             .child(content);
-        let area = div().flex().flex_1().min_h_0().child(side);
+        let area = div().relative().flex().flex_1().min_h_0().child(side);
+        let equalizer = self.equalizer_panel(window, s, cx);
         self.surface(window, cx)
             .pt(px(crate::DESKTOP_TITLE_HEIGHT))
-            .child(if covered {
-                area.child(self.queue_panel(lib, window, s, None, cx))
-            } else {
-                let panel = (!window.small && queue_width > 0.)
-                    .then(|| self.queue_panel(lib, window, s, Some(queue_width), cx));
-                area.child(content.when(panel.is_some(), |d| d.rounded_tr(px(10.))))
-                    .children(panel)
-            })
+            .child(
+                if covered {
+                    area.child(self.queue_panel(lib, window, s, None, cx))
+                } else {
+                    let panel = (!window.small && queue_width > 0.)
+                        .then(|| self.queue_panel(lib, window, s, Some(queue_width), cx));
+                    area.child(content.when(panel.is_some(), |d| d.rounded_tr(px(10.))))
+                        .children(panel)
+                }
+                .children(equalizer),
+            )
             .child(self.mini_player(lib, window, s, cx))
     }
 
@@ -710,29 +744,13 @@ impl Desktop {
             .text_size(px(14.))
             .line_height(px(20.))
             .text_color(t.ink)
-            .on_mouse_move(cx.listener(|a, event: &gpui::MouseMoveEvent, _, cx| {
-                if a.desktop.sliders.dragging() {
-                    a.drag_slider(event.position.x, event.pressed_button.is_none(), cx);
-                    return;
-                }
-                let queue = &mut a.desktop.queue_scroll;
-                let nav = &mut a.desktop.nav;
-                if event.pressed_button != Some(gpui::MouseButton::Left) {
-                    nav.end_drag();
-                    queue.end_drag();
-                } else if nav.search.selecting {
-                    nav.search.pointer(event.position.x, true);
-                    cx.notify();
-                } else if nav.scroll.drag(event.position.y) || queue.drag(event.position.y) {
-                    cx.notify();
-                }
-            }))
+            .on_mouse_move(cx.listener(|a, event, _, cx| a.pointer_moved(event, cx)))
             .on_mouse_up(
                 gpui::MouseButton::Left,
                 cx.listener(|a, e: &gpui::MouseUpEvent, _, cx| {
                     a.desktop.nav.end_drag();
                     a.desktop.queue_scroll.end_drag();
-                    a.drag_slider(e.position.x, true, cx);
+                    a.drag_slider(e.position, true, cx);
                 }),
             )
             .on_mouse_up_out(
@@ -740,7 +758,7 @@ impl Desktop {
                 cx.listener(|a, e: &gpui::MouseUpEvent, _, cx| {
                     a.desktop.nav.end_drag();
                     a.desktop.queue_scroll.end_drag();
-                    a.drag_slider(e.position.x, true, cx);
+                    a.drag_slider(e.position, true, cx);
                 }),
             )
     }

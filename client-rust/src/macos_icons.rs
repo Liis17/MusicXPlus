@@ -50,6 +50,7 @@ fn symbol(glyph: &str) -> &'static [u8] {
         "\u{e8fd}" => path!("M3 5H5M9 5H21M3 12H5M9 12H21M3 19H5M9 19H21"),
         "\u{e921}" => path!("M3 4H21V20H3ZM7 15H17"),
         "\u{e995}" => path!("M3 10V14M8 5V19M13 2V22M18 7V17M22 10V14"),
+        "\u{e9e9}" => path!("M5 3V21M12 3V21M19 3V21M2 15H8M9 8H15M16 16H22"),
         "\u{eb51}" => {
             path!("M12 21L4 13A5 5 0 0 1 11 6L12 7L13 6A5 5 0 0 1 20 13Z")
         }

@@ -2,6 +2,7 @@
 
 #[cfg(windows)]
 mod audio;
+mod audio_bands;
 mod auth;
 #[cfg(windows)]
 mod autostart;

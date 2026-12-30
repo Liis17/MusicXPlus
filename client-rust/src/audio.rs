@@ -1,12 +1,17 @@
-use crate::{library::Track, media_cache::Location, player::Action};
+use crate::{
+    audio_bands::{BANDS, FREQUENCIES, MAX_GAIN},
+    library::Track,
+    media_cache::Location,
+    player::Action,
+};
 use async_channel::Sender;
 use std::path::Path;
 use windows::{
     Foundation::{TimeSpan, TypedEventHandler, Uri},
     Media::{
         Audio::{
-            AudioDeviceOutputNode, AudioGraph, AudioGraphSettings, AudioSubmixNode,
-            MediaSourceAudioInputNode,
+            AudioDeviceOutputNode, AudioGraph, AudioGraphSettings, AudioSubmixNode, EqualizerBand,
+            EqualizerEffectDefinition, MediaSourceAudioInputNode,
         },
         Core::MediaSource,
         Devices::{AudioDeviceRole, DefaultAudioRenderDeviceChangedEventArgs, MediaDevice},
@@ -38,12 +43,32 @@ pub enum Event {
 }
 
 // Downloaded files play through this graph: track -> mix -> device.
-// Effects for every track, such as an equalizer, belong on `mix`.
+// Effects for every track, such as the equalizer, belong on `mix`.
 #[derive(Clone)]
 pub struct Graph {
     graph: AudioGraph,
     mix: AudioSubmixNode,
     device: AudioDeviceOutputNode,
+    bands: Vec<EqualizerBand>,
+}
+
+// One Windows equalizer has four bands, so several of them follow each other.
+fn equalizer(graph: &AudioGraph, mix: &AudioSubmixNode) -> Result<Vec<EqualizerBand>> {
+    let mut bands = Vec::new();
+    for frequencies in FREQUENCIES.chunks(4) {
+        let effect = EqualizerEffectDefinition::Create(graph)?;
+        for (i, band) in effect.Bands()?.into_iter().enumerate() {
+            band.SetGain(1.)?;
+            // Wider bands overlap so much that raising all of them adds up to 50 dB.
+            band.SetBandwidth(0.25)?;
+            if let Some(frequency) = frequencies.get(i) {
+                band.SetFrequencyCenter(*frequency)?;
+                bands.push(band);
+            }
+        }
+        mix.EffectDefinitions()?.Append(&effect)?;
+    }
+    Ok(bands)
 }
 
 impl Graph {
@@ -64,7 +89,14 @@ impl Graph {
             let _ = tx.try_send(Event::DeviceChanged);
             Ok(())
         }))?;
-        Ok(Self { graph, mix, device })
+        // Play without the equalizer if Windows cannot create it.
+        let bands = equalizer(&graph, &mix).unwrap_or_default();
+        Ok(Self {
+            graph,
+            mix,
+            device,
+            bands,
+        })
     }
 }
 
@@ -80,6 +112,8 @@ pub struct Engine {
     graph: Option<Graph>,
     file: Option<MediaSourceAudioInputNode>,
     volume: f64,
+    // The loudest output that boosted bands do not push into clipping.
+    ceiling: f64,
     device_changed: Option<i64>,
     output: Sender<Event>,
     opened: Option<i64>,
@@ -237,6 +271,7 @@ impl Engine {
             graph: None,
             file: None,
             volume,
+            ceiling: 1.,
             device_changed,
             output,
             opened: None,
@@ -297,7 +332,9 @@ impl Engine {
         node: MediaSourceAudioInputNode,
         generation: u64,
     ) -> Result<()> {
-        graph.device.SetOutgoingGain(self.volume)?;
+        graph
+            .device
+            .SetOutgoingGain(self.volume.min(self.ceiling))?;
         let tx = self.output.clone();
         node.MediaSourceCompleted(&TypedEventHandler::new(move |_, _| {
             let _ = tx.try_send(Event::Ended(generation));
@@ -358,9 +395,22 @@ impl Engine {
     pub fn volume(&mut self, value: f64) -> Result<()> {
         self.volume = value.clamp(0., 1.);
         if let Some(graph) = &self.graph {
-            graph.device.SetOutgoingGain(self.volume)?;
+            graph
+                .device
+                .SetOutgoingGain(self.volume.min(self.ceiling))?;
         }
         self.player.SetVolume(self.volume)
+    }
+    // Changes the sound of the current track at once. Streams bypass the graph.
+    pub fn equalizer(&mut self, gains: &[f64; BANDS]) {
+        let gains = gains.map(|gain| gain.clamp(-MAX_GAIN, MAX_GAIN));
+        let factor = |gain: f64| 10f64.powf(gain / 20.);
+        self.ceiling = factor(-gains.iter().copied().fold(0., f64::max));
+        let Some(graph) = &self.graph else { return };
+        for (band, gain) in graph.bands.iter().zip(gains) {
+            let _ = band.SetGain(factor(gain));
+        }
+        let _ = self.volume(self.volume);
     }
     pub fn plays_file(&self) -> bool {
         self.file.is_some()
@@ -523,6 +573,19 @@ mod tests {
         open(&mut engine, 2)?;
         assert!((engine.duration().unwrap() - 2.).abs() < 0.1);
         engine.gain(0.5);
+        let mut gains = [0.; BANDS];
+        gains[9] = 6.;
+        engine.volume(1.)?;
+        engine.equalizer(&gains);
+        let graph = engine.graph.as_ref().unwrap();
+        assert_eq!(graph.bands.len(), BANDS);
+        assert_eq!(graph.bands[9].FrequencyCenter()?, 16000.);
+        assert!((graph.bands[9].Gain()? - 1.995).abs() < 0.001);
+        // The boost takes its headroom from the output, a lower volume already has it.
+        assert!((graph.device.OutgoingGain()? - 0.501).abs() < 0.001);
+        engine.volume(0.3)?;
+        assert_eq!(engine.graph.as_ref().unwrap().device.OutgoingGain()?, 0.3);
+        engine.volume(0.)?;
         engine.play()?;
         std::thread::sleep(Duration::from_millis(400));
         engine.pause()?;
