@@ -1174,6 +1174,8 @@ impl Desktop {
                                 .on_click(cx.listener(move |a, _, _, cx| {
                                     a.desktop.nav.language_menu = false;
                                     if a.language != option {
+                                        // The text matched rows in the previous language.
+                                        a.desktop.nav.search = Default::default();
                                         a.switch_language();
                                     }
                                     cx.notify();
