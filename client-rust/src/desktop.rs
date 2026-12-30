@@ -1074,6 +1074,16 @@ impl Desktop {
                 .text_color(t.muted)
                 .child(t.label(s.no_results))
         };
+        let refresh = || {
+            t.button(s.refresh)
+                .id("update")
+                .on_click(cx.listener(|a, _, _, cx| a.prepare(crate::library::Refresh::Full, cx)))
+        };
+        let logout = || {
+            t.button(s.logout)
+                .id("logout")
+                .on_click(cx.listener(|a, _, _, cx| a.logout(cx)))
+        };
         if self.nav.page == Page::Profile {
             let account = section(
                 s.account,
@@ -1082,17 +1092,11 @@ impl Desktop {
                         found(&[s.tracks, s.refresh]),
                         row("\u{e8d6}", s.tracks, None)
                             .when_some(lib.total, |d, n| d.child(n.to_string()))
-                            .child(t.button(s.refresh).id("update").on_click(cx.listener(
-                                |a, _, _, cx| a.prepare(crate::library::Refresh::Full, cx),
-                            ))),
+                            .child(refresh()),
                     ),
                     (
                         found(&[s.local, s.logout]),
-                        row("\u{e8ac}", s.account, Some(s.local)).child(
-                            t.button(s.logout)
-                                .id("logout")
-                                .on_click(cx.listener(|a, _, _, cx| a.logout(cx))),
-                        ),
+                        row("\u{e8ac}", s.account, Some(s.local)).child(logout()),
                     ),
                 ],
             );
@@ -1189,7 +1193,63 @@ impl Desktop {
                         })),
                 ))
             });
+        let line = || div().flex().items_center().gap(px(16.));
+        let account = div()
+            .flex()
+            .flex_col()
+            .gap(px(16.))
+            .p(px(16.))
+            .bg(t.card)
+            .border_1()
+            .border_color(t.edge)
+            .rounded(px(5.))
+            .child(
+                line()
+                    .child(avatar(lib, t, 56.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(16.))
+                                    .line_height(px(24.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(lib.name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(12.))
+                                    .text_color(t.muted)
+                                    .child(format!("{} {}", s.signed_in_as, lib.user_id)),
+                            ),
+                    )
+                    .child(logout()),
+            )
+            .child(
+                line()
+                    .child(div().flex_1().min_w_0().child(t.label(s.tracks)))
+                    .when_some(lib.total, |d, n| d.child(n.to_string()))
+                    .child(refresh()),
+            );
+        let id = lib.user_id.to_string();
         let mut rows = section(
+            s.account,
+            vec![(
+                found(&[
+                    &lib.name,
+                    &id,
+                    s.signed_in_as,
+                    s.logout,
+                    s.tracks,
+                    s.refresh,
+                ]),
+                account,
+            )],
+        );
+        rows.extend(section(
             s.appearance,
             vec![
                 (
@@ -1217,7 +1277,7 @@ impl Desktop {
                     )),
                 ),
             ],
-        );
+        ));
         rows.extend(section(
             s.behavior,
             vec![
