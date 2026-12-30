@@ -63,7 +63,7 @@ impl IconStyle {
 
 static ICON_STYLE: AtomicU8 = AtomicU8::new(IconStyle::Color as u8);
 
-fn hwnd(window: &gpui::Window) -> Option<HWND> {
+pub fn hwnd(window: &gpui::Window) -> Option<HWND> {
     let handle = HasWindowHandle::window_handle(window).ok()?;
     let RawWindowHandle::Win32(raw) = handle.as_raw() else {
         return None;
@@ -131,9 +131,14 @@ fn flat_icon(shade: u8) -> Option<Owned<HICON>> {
     }
     let filter = image::imageops::FilterType::Lanczos3;
     let image = image::imageops::resize(&image, side as u32, side as u32, filter);
-    let pixels: Vec<u8> = image
-        .pixels()
-        .flat_map(|pixel| [shade, shade, shade, pixel[3]])
+    let alpha: Vec<u8> = image.pixels().map(|pixel| pixel[3]).collect();
+    create_icon(side, shade, &alpha)
+}
+
+pub fn create_icon(side: i32, shade: u8, alpha: &[u8]) -> Option<Owned<HICON>> {
+    let pixels: Vec<u8> = alpha
+        .iter()
+        .flat_map(|alpha| [shade, shade, shade, *alpha])
         .collect();
     let mask = vec![0u8; (side as usize).div_ceil(16) * 2 * side as usize];
     unsafe {

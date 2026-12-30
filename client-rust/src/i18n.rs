@@ -136,6 +136,14 @@ pub struct Strings {
     pub hide_on_close_hint: &'static str,
     pub show_window: &'static str,
     pub close_window: &'static str,
+    #[cfg(windows)]
+    pub previous_track: &'static str,
+    #[cfg(windows)]
+    pub play: &'static str,
+    #[cfg(windows)]
+    pub pause: &'static str,
+    #[cfg(windows)]
+    pub next_track: &'static str,
     pub on: &'static str,
     pub off: &'static str,
     pub session_save_error: &'static str,
@@ -285,6 +293,14 @@ const RU: Strings = Strings {
     ),
     show_window: platform_text("Развернуть", "Показать MusicX+"),
     close_window: "Закрыть",
+    #[cfg(windows)]
+    previous_track: "Назад",
+    #[cfg(windows)]
+    play: "Воспроизвести",
+    #[cfg(windows)]
+    pause: "Пауза",
+    #[cfg(windows)]
+    next_track: "Далее",
     on: "Вкл.",
     off: "Откл.",
     session_save_error: platform_text(
@@ -435,6 +451,14 @@ const EN: Strings = Strings {
     ),
     show_window: platform_text("Restore", "Show MusicX+"),
     close_window: "Close",
+    #[cfg(windows)]
+    previous_track: "Previous",
+    #[cfg(windows)]
+    play: "Play",
+    #[cfg(windows)]
+    pause: "Pause",
+    #[cfg(windows)]
+    next_track: "Next",
     on: "On",
     off: "Off",
     session_save_error: platform_text(

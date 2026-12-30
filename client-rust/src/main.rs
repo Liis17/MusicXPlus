@@ -29,6 +29,8 @@ mod scramble;
 mod scroll;
 mod search;
 #[cfg(windows)]
+mod thumbbar;
+#[cfg(windows)]
 mod tray;
 #[cfg(target_os = "macos")]
 use macos::titlebar;
@@ -210,6 +212,19 @@ fn titlebar(
 }
 
 impl Login {
+    #[cfg(windows)]
+    fn thumbbar(&self) -> thumbbar::State {
+        let player = &self.desktop.player;
+        let current = player.queue.current().is_some();
+        thumbbar::State {
+            playing: player.playing(),
+            previous: current,
+            toggle: current,
+            next: player.queue.has_next(),
+            language: self.language,
+        }
+    }
+
     fn save_session(&mut self) {
         if let LoginSession::Active(session) = &self.session {
             self.desktop.session_save_error = credentials::save(session).is_err();
@@ -1275,6 +1290,21 @@ fn main() {
                         }
                     })
                     .detach();
+                #[cfg(windows)]
+                {
+                    let (clicks, actions) = async_channel::unbounded();
+                    thumbbar::install(window, clicks);
+                    cx.observe(&view, |view, cx| thumbbar::update(view.read(cx).thumbbar()))
+                        .detach();
+                    view.update(cx, |_, cx| {
+                        cx.spawn(async move |view, cx| {
+                            while let Ok(action) = actions.recv().await {
+                                let _ = view.update(cx, |this, cx| this.control(action, cx));
+                            }
+                        })
+                        .detach();
+                    });
+                }
                 view.update(cx, |this, cx| this.restore(cx));
                 view
             },
