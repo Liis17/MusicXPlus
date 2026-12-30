@@ -1,102 +1,51 @@
-use crate::{auth::Session, library::Error};
+// Renews a sign-in the way Music-M does: an exchange token issued for the live
+// session is traded for a new access token once VK rejects the old one.
+use crate::{
+    auth::{self, Session},
+    library::{self, Error},
+};
 use reqwest::{blocking::Client, redirect::Policy};
-use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     io::Read,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    sync::{Mutex, PoisonError},
+    time::Duration,
 };
 
-const CLIENT_ID: u64 = 55005249;
+const API: &str = "https://api.vk.ru/method/";
 
-#[derive(Clone, Serialize, Deserialize)]
-pub struct Grant {
-    pub user_id: u64,
-    refresh_token: String,
-    device_id: String,
-    expires_at: Option<u64>,
+// The rejected access token and the session that replaced it.
+type Last = Mutex<Option<(String, Session)>>;
+static LAST: Last = Mutex::new(None);
+
+pub fn renewable(error: Error) -> bool {
+    error.rejects_session() || error == Error::Vk(1114)
 }
 
-fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
+fn field(value: &Value) -> Option<String> {
+    value
+        .as_str()
+        .filter(|v| !v.trim().is_empty())
+        .map(str::to_owned)
 }
 
-fn number(value: &Value) -> Option<u64> {
-    value.as_u64().or_else(|| value.as_str()?.parse().ok())
-}
-
-// A zero lifetime gives us no useful deadline. Keep the issued pair and let
-// an actual authorization error trigger one refresh instead of a startup loop.
-fn deadline(ttl: u64) -> Option<u64> {
-    (ttl > 0).then(|| now().saturating_add(ttl))
-}
-
-fn field(value: &Value) -> Option<&str> {
-    value.as_str().filter(|v| !v.trim().is_empty())
-}
-
-impl Grant {
-    pub fn from_login(payload: &Value) -> Option<Self> {
-        // Never mix another application's QR session or a locally generated
-        // device identifier with a VK ID grant issued for MusicX+.
-        if number(payload.get("client_id").or_else(|| payload.get("app_id"))?)? != CLIENT_ID {
-            return None;
-        }
-        Some(Self {
-            user_id: number(&payload["user_id"]).filter(|id| *id != 0)?,
-            refresh_token: field(&payload["refresh_token"])?.into(),
-            device_id: field(&payload["device_id"])?.into(),
-            expires_at: number(&payload["expires_in"]).and_then(deadline),
-        })
-    }
-
-    fn rotate(&self, body: &Value, state: &str) -> Result<(String, Self), Error> {
-        if body["state"].as_str() != Some(state) || number(&body["user_id"]) != Some(self.user_id) {
-            return Err(Error::InvalidResponse);
-        }
-        let ttl = number(&body["expires_in"]).ok_or(Error::InvalidResponse)?;
-        let next = Self {
-            refresh_token: field(&body["refresh_token"])
-                .ok_or(Error::InvalidResponse)?
-                .into(),
-            expires_at: deadline(ttl),
-            ..self.clone()
-        };
-        Ok((
-            field(&body["access_token"])
-                .ok_or(Error::InvalidResponse)?
-                .into(),
-            next,
-        ))
-    }
-}
-
-fn renew(session: Session) -> Result<Session, Error> {
-    exchange(session, "https://id.vk.ru/oauth2/auth")
-}
-
-fn exchange(mut session: Session, endpoint: &str) -> Result<Session, Error> {
-    let grant = session.renewal.as_ref().ok_or(Error::InvalidToken)?;
-    let mut random = [0; 16];
-    getrandom::fill(&mut random).map_err(|_| Error::Unavailable)?;
-    let state = format!("{:032x}", u128::from_be_bytes(random));
-    let response = Client::builder()
+fn call(
+    api: &str,
+    method: &str,
+    session: &Session,
+    params: &[(&str, &str)],
+) -> Result<Value, Error> {
+    let mut form = vec![("v", auth::API_VERSION), ("lang", "ru")];
+    form.extend(session.device_id.as_deref().map(|id| ("device_id", id)));
+    form.extend(params);
+    let reply = Client::builder()
         .timeout(Duration::from_secs(12))
         .no_proxy()
         .redirect(Policy::none())
         .build()
+        .map(|client| auth::api_headers(client.post(format!("{api}{method}"))))
         .map_err(|_| Error::Unavailable)?
-        .post(endpoint)
-        .form(&[
-            ("grant_type", "refresh_token"),
-            ("client_id", &CLIENT_ID.to_string()),
-            ("device_id", grant.device_id.as_str()),
-            ("refresh_token", grant.refresh_token.as_str()),
-            ("state", state.as_str()),
-        ])
+        .form(&form)
         .send()
         .map_err(|e| {
             if e.is_timeout() {
@@ -105,25 +54,111 @@ fn exchange(mut session: Session, endpoint: &str) -> Result<Session, Error> {
                 Error::Unavailable
             }
         })?;
-    let status = response.status();
-    if !status.is_success() && status.as_u16() != 400 {
-        return Err(Error::Http(status.as_u16()));
+    if !reply.status().is_success() {
+        return Err(Error::Http(reply.status().as_u16()));
     }
-    let body: Value =
-        serde_json::from_reader(response.take(1024 * 1024)).map_err(|_| Error::InvalidResponse)?;
-    if matches!(
-        body["error"].as_str(),
-        Some("invalid_grant" | "invalid_refresh_token")
-    ) {
-        return Err(Error::InvalidToken);
-    }
-    if !status.is_success() || body.get("error").is_some() {
+    let body =
+        serde_json::from_reader(reply.take(1024 * 1024)).map_err(|_| Error::InvalidResponse)?;
+    library::response(body)
+}
+
+// VK issues it only while the access token still works.
+pub fn exchange_token(session: &Session) -> Result<String, Error> {
+    issue(API, session)
+}
+
+fn issue(api: &str, session: &Session) -> Result<String, Error> {
+    let body = call(
+        api,
+        "execute.getUserInfo",
+        session,
+        &[
+            ("access_token", &session.access_token),
+            ("func_v", "30"),
+            ("androidVersion", "32"),
+            ("androidManufacturer", "MusicX+"),
+            ("androidModel", "MusicX+"),
+            ("needExchangeToken", "1"),
+        ],
+    )?;
+    field(&body["exchange_token"]).ok_or(Error::InvalidResponse)
+}
+
+fn trade(api: &str, session: &Session, id: &str, secret: &str) -> Result<Session, Error> {
+    let exchange = session
+        .exchange_token
+        .as_deref()
+        .ok_or(Error::InvalidToken)?;
+    let body = call(
+        api,
+        "auth.refreshTokens",
+        session,
+        &[
+            ("exchange_tokens", exchange),
+            ("scope", "all"),
+            ("initiator", "expired_token"),
+            ("active_index", "0"),
+            ("api_id", id),
+            ("client_id", id),
+            ("client_secret", secret),
+        ],
+    )?;
+    let Some(slot) = body["success"].get(0) else {
+        // A refused exchange token is reported inside a successful response.
+        return Err(match body["errors"][0]["code"].as_u64() {
+            Some(5) => Error::InvalidToken,
+            Some(code) => Error::Vk(code),
+            None => Error::InvalidResponse,
+        });
+    };
+    if session.user_id.is_none() || slot["user_id"].as_u64() != session.user_id {
         return Err(Error::InvalidResponse);
     }
-    let (token, next) = grant.rotate(&body, &state)?;
-    session.access_token = token;
-    session.renewal = Some(next);
-    Ok(session)
+    Ok(Session {
+        access_token: field(&slot["access_token"]["token"]).ok_or(Error::InvalidResponse)?,
+        ..session.clone()
+    })
+}
+
+// The player, the library and the catalog can all meet the expiry at once.
+// Only the first of them talks to VK, the others take its result.
+fn once(
+    last: &Last,
+    session: &Session,
+    refresh: impl FnOnce(&Session) -> Result<Session, Error>,
+) -> Result<Session, Error> {
+    let mut last = last.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some((old, new)) = &*last
+        && *old == session.access_token
+    {
+        return Ok(new.clone());
+    }
+    let new = refresh(session)?;
+    *last = Some((session.access_token.clone(), new.clone()));
+    Ok(new)
+}
+
+fn refresh(session: &Session) -> Result<Session, Error> {
+    let (id, secret) = auth::qr_keys().map_err(|_| Error::InvalidToken)?;
+    once(&LAST, session, |s| trade(API, s, &id, &secret))
+}
+
+// Returns the reason VK rejected the request when the session cannot be renewed.
+pub async fn renew(session: Session, reason: Error) -> Result<Session, Error> {
+    renew_with(session, reason, refresh).await
+}
+
+async fn renew_with(
+    session: Session,
+    reason: Error,
+    refresh: impl FnOnce(&Session) -> Result<Session, Error> + Send + 'static,
+) -> Result<Session, Error> {
+    if !renewable(reason) || session.exchange_token.is_none() {
+        return Err(reason);
+    }
+    smol::unblock(move || refresh(&session))
+        .await
+        .map_err(|e| if e.rejects_session() { reason } else { e })
 }
 
 pub async fn execute<T: Send + 'static>(
@@ -131,30 +166,23 @@ pub async fn execute<T: Send + 'static>(
     request: impl Fn(&Session) -> Result<T, Error> + Clone + Send + 'static,
     save: impl FnOnce(&Session) -> Result<(), Error>,
 ) -> Result<T, Error> {
-    execute_with(session, request, save, renew).await
+    execute_with(session, request, save, refresh).await
 }
 
 async fn execute_with<T: Send + 'static>(
     session: Session,
     request: impl Fn(&Session) -> Result<T, Error> + Clone + Send + 'static,
     save: impl FnOnce(&Session) -> Result<(), Error>,
-    refresh: impl FnOnce(Session) -> Result<Session, Error> + Send + 'static,
+    refresh: impl FnOnce(&Session) -> Result<Session, Error> + Send + 'static,
 ) -> Result<T, Error> {
-    let grant = session
-        .renewal
-        .as_ref()
-        .filter(|g| Some(g.user_id) == session.user_id);
-    let expired = grant.and_then(|g| g.expires_at).is_some_and(|t| t <= now());
-    if !expired {
-        let attempt = request.clone();
-        let current = session.clone();
-        let result = smol::unblock(move || attempt(&current)).await;
-        if grant.is_none() || !matches!(result, Err(e) if e.rejects_session()) {
-            return result;
-        }
-    }
-    let updated = smol::unblock(move || refresh(session)).await?;
-    // Save the rotated credential before the retry, even if the retry times out.
+    let attempt = request.clone();
+    let current = session.clone();
+    let reason = match smol::unblock(move || attempt(&current)).await {
+        Err(e) if renewable(e) => e,
+        result => return result,
+    };
+    let updated = renew_with(session, reason, refresh).await?;
+    // Save the new token before the retry, even if the retry times out.
     save(&updated)?;
     smol::unblock(move || request(&updated)).await
 }
@@ -166,23 +194,27 @@ mod tests {
     use std::{
         io::{BufRead, BufReader, Write},
         net::TcpListener,
+        sync::atomic::{AtomicUsize, Ordering},
     };
 
     fn session() -> Session {
-        let mut session: Session = serde_json::from_value(json!({
-            "user_id":42,"access_token":"old","device_id":"local"
+        serde_json::from_value(json!({
+            "user_id":42,"access_token":"old","device_id":"local","exchange_token":"spare"
         }))
-        .unwrap();
-        session.renewal = Grant::from_login(&json!({
-            "client_id":CLIENT_ID,"user_id":"42","refresh_token":"before","device_id":"issued","expires_in":3600
-        }));
-        session
+        .unwrap()
     }
 
-    #[test]
-    fn rotation_is_saved_before_failed_retry_and_survives_restart() {
+    fn renewed(s: &Session) -> Result<Session, Error> {
+        Ok(Session {
+            access_token: "new".into(),
+            ..s.clone()
+        })
+    }
+
+    // Answers one request and returns its first line with the decoded form.
+    fn serve(reply: Value) -> (String, std::thread::JoinHandle<String>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}/auth", listener.local_addr().unwrap());
+        let api = format!("http://{}/", listener.local_addr().unwrap());
         let server = std::thread::spawn(move || {
             let (mut socket, _) = listener.accept().unwrap();
             socket
@@ -193,113 +225,150 @@ mod tests {
             while !headers.ends_with("\r\n\r\n") {
                 assert!(reader.read_line(&mut headers).unwrap() > 0);
             }
-            assert!(headers.starts_with("POST /auth HTTP/"));
             let len = headers
                 .to_lowercase()
                 .lines()
-                .find_map(|l| {
-                    l.strip_prefix("content-length: ")
-                        .map(|v| v.parse::<usize>().unwrap())
-                })
+                .find_map(|l| l.strip_prefix("content-length: ")?.parse().ok())
                 .unwrap();
             let mut data = vec![0; len];
             reader.read_exact(&mut data).unwrap();
-            let form = String::from_utf8(data).unwrap();
-            assert!(
-                form.contains("grant_type=refresh_token")
-                    && form.contains("device_id=issued")
-                    && form.contains("refresh_token=before")
-            );
-            let state = form
-                .split('&')
-                .find_map(|v| v.strip_prefix("state="))
-                .unwrap();
-            assert_eq!(state.len(), 32);
-            let reply=json!({"state":state,"user_id":42,"access_token":"new","refresh_token":"after","expires_in":300}).to_string();
+            let reply = reply.to_string();
             write!(
                 socket,
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
                 reply.len(),
-                reply
             )
             .unwrap();
+            format!(
+                "{}&{}&",
+                headers.lines().next().unwrap(),
+                String::from_utf8(data).unwrap()
+            )
         });
-        let mut stored = Vec::new();
-        let result = smol::block_on(execute_with(
-            session(),
-            |s| {
-                if s.access_token == "old" {
-                    Err::<(), _>(Error::ExpiredToken)
-                } else {
-                    Err(Error::Timeout)
-                }
-            },
-            |s| {
-                stored = serde_json::to_vec(s).unwrap();
-                Ok(())
-            },
-            move |s| exchange(s, &url),
-        ));
-        server.join().unwrap();
-        assert_eq!(result, Err(Error::Timeout));
-        let restored: Session = serde_json::from_slice(&stored).unwrap();
-        assert!(restored.renewal.as_ref().unwrap().refresh_token == "after");
-        let result = smol::block_on(execute_with(
-            restored,
-            |s| Ok(s.access_token == "new"),
-            |_| panic!(),
-            |_| panic!(),
-        ));
-        assert_eq!(result, Ok(true));
+        (api, server)
     }
 
     #[test]
-    fn expired_token_is_replaced_before_first_request_and_only_once() {
-        let mut old = session();
-        old.renewal.as_mut().unwrap().expires_at = Some(1);
+    fn exchange_token_is_requested_with_the_session_and_read_from_the_reply() {
+        let (api, server) = serve(json!({"response":{"exchange_token":"fresh","profile":{}}}));
+        assert_eq!(issue(&api, &session()), Ok("fresh".into()));
+        let sent = server.join().unwrap();
+        assert!(sent.starts_with("POST /execute.getUserInfo HTTP/"));
+        for part in [
+            "access_token=old&",
+            "needExchangeToken=1&",
+            "device_id=local&",
+        ] {
+            assert!(sent.contains(part), "{part}");
+        }
+        for (reply, error) in [
+            (json!({"response":{"profile":{}}}), Error::InvalidResponse),
+            (json!({"error":{"error_code":15}}), Error::Vk(15)),
+        ] {
+            let (api, server) = serve(reply);
+            assert_eq!(issue(&api, &session()), Err(error));
+            server.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn exchange_token_buys_a_new_access_token_without_sending_the_old_one() {
+        let (api, server) = serve(json!({"response":{"errors":[],"success":[
+            {"index":0,"user_id":42,"access_token":{"token":"new","expires_in":86400}}]}}));
+        let new = trade(&api, &session(), "7", "sample").unwrap();
+        assert!(new.access_token == "new" && new.exchange_token.as_deref() == Some("spare"));
+        let sent = server.join().unwrap();
+        assert!(sent.starts_with("POST /auth.refreshTokens HTTP/"));
+        for part in [
+            "exchange_tokens=spare&",
+            "initiator=expired_token&",
+            "client_id=7&",
+            "client_secret=sample&",
+            "device_id=local&",
+        ] {
+            assert!(sent.contains(part), "{part}");
+        }
+        assert!(!sent.contains("access_token="));
+    }
+
+    #[test]
+    fn refused_and_foreign_replies_do_not_replace_the_session() {
+        let foreign = json!({"index":0,"user_id":43,"access_token":{"token":"new"}});
+        let empty = json!({"index":0,"user_id":42,"access_token":{"token":""}});
+        for (reply, error) in [
+            // The reply VK gives to an unknown exchange token.
+            (
+                json!({"success":[],"errors":[{"index":0,"code":5}]}),
+                Error::InvalidToken,
+            ),
+            (
+                json!({"success":[],"errors":[{"index":0,"code":10}]}),
+                Error::Vk(10),
+            ),
+            (
+                json!({"success":[foreign],"errors":[]}),
+                Error::InvalidResponse,
+            ),
+            (
+                json!({"success":[empty],"errors":[]}),
+                Error::InvalidResponse,
+            ),
+        ] {
+            let (api, server) = serve(json!({"response":reply}));
+            assert_eq!(trade(&api, &session(), "7", "sample").err(), Some(error));
+            server.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn new_token_is_saved_before_a_failed_retry_and_survives_restart() {
+        for error in [Error::InvalidToken, Error::ExpiredToken, Error::Vk(1114)] {
+            let mut stored = Vec::new();
+            let result = smol::block_on(execute_with(
+                session(),
+                move |s| {
+                    Err::<(), _>(if s.access_token == "old" {
+                        error
+                    } else {
+                        Error::Timeout
+                    })
+                },
+                |s| {
+                    stored = serde_json::to_vec(s).unwrap();
+                    Ok(())
+                },
+                renewed,
+            ));
+            assert_eq!(result, Err(Error::Timeout));
+            let restored: Session = serde_json::from_slice(&stored).unwrap();
+            assert!(restored.access_token == "new");
+            assert!(restored.exchange_token.as_deref() == Some("spare"));
+        }
+    }
+
+    #[test]
+    fn a_session_is_renewed_only_once_per_request() {
         let result = smol::block_on(execute_with(
-            old,
-            |s| {
-                assert!(s.access_token == "new");
-                Err::<(), _>(Error::InvalidToken)
-            },
+            session(),
+            |_| Err::<(), _>(Error::InvalidToken),
             |_| Ok(()),
-            |mut s| {
-                s.access_token = "new".into();
-                Ok(s)
-            },
+            renewed,
         ));
         assert_eq!(result, Err(Error::InvalidToken));
     }
 
     #[test]
-    fn zero_lifetime_does_not_discard_a_rotated_pair_or_refresh_on_every_start() {
-        let mut s = session();
-        let response = json!({"state":"ok", "user_id":42, "access_token":"new",
-            "refresh_token":"rotated","expires_in":0});
-        let (token, next) = s.renewal.as_ref().unwrap().rotate(&response, "ok").unwrap();
-        assert!(next.refresh_token == "rotated");
-        s.access_token = token;
-        s.renewal = Some(next);
-        let result = smol::block_on(execute_with(
-            s,
-            |current| Ok(current.access_token == "new"),
-            |_| panic!(),
-            |_| panic!(),
-        ));
-        assert_eq!(result, Ok(true));
-    }
-
-    #[test]
-    fn legacy_session_and_transient_failures_do_not_rotate() {
-        let old: Session =
-            serde_json::from_value(json!({"access_token":"old","user_id":42})).unwrap();
-        assert!(old.renewal.is_none());
+    fn sessions_without_an_exchange_token_and_other_errors_are_not_renewed() {
+        // A record saved by an earlier version, with its unused VK ID grant.
+        let old: Session = serde_json::from_value(json!({"access_token":"old","user_id":42,
+            "renewal":{"user_id":42,"refresh_token":"a","device_id":"b","expires_at":null}}))
+        .unwrap();
+        assert!(old.exchange_token.is_none());
         for (s, error) in [
-            (old, Error::InvalidToken),
+            (old.clone(), Error::ExpiredToken),
+            (old, Error::Vk(1114)),
             (session(), Error::Timeout),
-            (session(), Error::InvalidResponse),
-            (session(), Error::Vk(1114)),
+            (session(), Error::Vk(15)),
         ] {
             let result = smol::block_on(execute_with(
                 s,
@@ -312,20 +381,46 @@ mod tests {
     }
 
     #[test]
-    fn rejects_foreign_grants_mismatched_responses_and_partial_rotations() {
-        assert!(
-            Grant::from_login(
-                &json!({"client_id":1,"user_id":42,"device_id":"issued","refresh_token":"test"})
-            )
-            .is_none()
-        );
-        let grant = session().renewal.unwrap();
-        let mut reply = json!({"state":"ok","user_id":42,"access_token":"new","refresh_token":"after","expires_in":300});
-        assert!(grant.rotate(&reply, "other").is_err());
-        reply["user_id"] = json!(123);
-        assert!(grant.rotate(&reply, "ok").is_err());
-        reply["user_id"] = json!(42);
-        reply["refresh_token"] = json!("");
-        assert!(grant.rotate(&reply, "ok").is_err());
+    fn failed_renewal_asks_for_a_sign_in_only_when_vk_refuses_it() {
+        for (reason, refusal, shown) in [
+            (
+                Error::ExpiredToken,
+                Error::InvalidToken,
+                Error::ExpiredToken,
+            ),
+            (Error::Vk(1114), Error::InvalidToken, Error::Vk(1114)),
+            (Error::ExpiredToken, Error::Timeout, Error::Timeout),
+            (Error::ExpiredToken, Error::Unavailable, Error::Unavailable),
+        ] {
+            let result = smol::block_on(renew_with(session(), reason, move |_| Err(refusal)));
+            assert_eq!(result.err(), Some(shown));
+        }
+    }
+
+    #[test]
+    fn simultaneous_rejections_share_one_renewal() {
+        let last = Last::default();
+        let calls = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    let new = once(&last, &session(), |s| {
+                        calls.fetch_add(1, Ordering::Relaxed);
+                        std::thread::sleep(Duration::from_millis(30));
+                        renewed(s)
+                    });
+                    assert!(new.unwrap().access_token == "new");
+                });
+            }
+        });
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        // The replacement expires in its turn.
+        let next = once(&last, &renewed(&session()).unwrap(), |s| {
+            Ok(Session {
+                access_token: "newest".into(),
+                ..s.clone()
+            })
+        });
+        assert!(next.unwrap().access_token == "newest");
     }
 }

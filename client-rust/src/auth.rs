@@ -48,7 +48,7 @@ pub struct Session {
     #[serde(default)]
     pub device_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub renewal: Option<crate::renewal::Grant>,
+    pub exchange_token: Option<String>,
 }
 
 #[derive(Clone)]
@@ -85,16 +85,20 @@ fn qr_credentials(id: Option<String>, secret: Option<String>) -> Result<(String,
     Ok((id.to_string(), secret))
 }
 
+pub(crate) fn qr_keys() -> Result<(String, String), Error> {
+    qr_credentials(
+        std::env::var("MUSICX_QR_CLIENT_ID")
+            .ok()
+            .or(option_env!("MUSICX_QR_CLIENT_ID").map(String::from)),
+        std::env::var("MUSICX_QR_CLIENT_SECRET")
+            .ok()
+            .or(option_env!("MUSICX_QR_CLIENT_SECRET").map(String::from)),
+    )
+}
+
 impl Auth {
     pub fn new() -> Result<Self, Error> {
-        let (client_id, client_secret) = qr_credentials(
-            std::env::var("MUSICX_QR_CLIENT_ID")
-                .ok()
-                .or(option_env!("MUSICX_QR_CLIENT_ID").map(String::from)),
-            std::env::var("MUSICX_QR_CLIENT_SECRET")
-                .ok()
-                .or(option_env!("MUSICX_QR_CLIENT_SECRET").map(String::from)),
-        )?;
+        let (client_id, client_secret) = qr_keys()?;
         let client = Client::builder()
             .timeout(Duration::from_secs(15))
             .no_proxy()
@@ -189,22 +193,16 @@ impl Auth {
                     .and_then(Value::as_str)
                     .filter(|token| !token.is_empty())
                     .ok_or(Error::Invalid)?;
-                let (access_token, grant) = self.connect_code_auth(super_app_token, &qr.auth_id)?;
+                let access_token = self.connect_code_auth(super_app_token, &qr.auth_id)?;
                 let user_id = body.get("user_id").and_then(Value::as_u64).or_else(|| {
                     body.get("user_id")
                         .and_then(Value::as_str)
                         .and_then(|s| s.parse().ok())
                 });
-                let user_id = user_id.filter(|id| *id != 0);
-                if let (Some(id), Some(g)) = (user_id, &grant)
-                    && g.user_id != id
-                {
-                    return Err(Error::Invalid);
-                }
                 Ok(Poll::Confirmed(Session {
                     access_token,
-                    user_id: user_id.or_else(|| grant.as_ref().map(|g| g.user_id)),
-                    renewal: grant,
+                    user_id: user_id.filter(|id| *id != 0),
+                    exchange_token: None,
                     device_id: Some(self.device_id.clone()),
                 }))
             }
@@ -274,11 +272,7 @@ impl Auth {
         Ok(token)
     }
 
-    fn connect_code_auth(
-        &self,
-        token: &str,
-        uuid: &str,
-    ) -> Result<(String, Option<crate::renewal::Grant>), Error> {
+    fn connect_code_auth(&self, token: &str, uuid: &str) -> Result<String, Error> {
         let request = self
             .client
             .post("https://login.vk.ru/?act=connect_code_auth")
@@ -318,12 +312,7 @@ impl Auth {
         {
             let _ = self.client.get(next).send();
         }
-        let payload = if body.get("access_token").is_some() {
-            &body
-        } else {
-            &body["data"]
-        };
-        Ok((access_token, crate::renewal::Grant::from_login(payload)))
+        Ok(access_token)
     }
 }
 
@@ -427,7 +416,7 @@ mod tests {
             access_token: "vk1.a.secret".into(),
             user_id: Some(42),
             device_id: Some("device".into()),
-            renewal: None,
+            exchange_token: None,
         };
         let encoded = serde_json::to_vec(&session).unwrap();
         let decoded: Session = serde_json::from_slice(&encoded).unwrap();

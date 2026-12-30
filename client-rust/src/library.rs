@@ -192,7 +192,7 @@ impl Error {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct Profile {
     id: u64,
     first_name: String,
@@ -203,7 +203,7 @@ struct Profile {
     photo_100: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct Counters {
     audios: Option<u64>,
 }
@@ -231,6 +231,7 @@ fn parse_profile(body: serde_json::Value) -> Result<Profile, Error> {
     Ok(profile)
 }
 
+#[derive(Clone)]
 pub struct VerifiedProfile {
     client: Client,
     profile: Profile,
@@ -589,7 +590,7 @@ fn request(
     serde_json::from_slice(&bytes).map_err(|_| Error::InvalidResponse)
 }
 
-fn response(mut body: serde_json::Value) -> Result<serde_json::Value, Error> {
+pub(crate) fn response(mut body: serde_json::Value) -> Result<serde_json::Value, Error> {
     if let Some(error) = body.get("error") {
         return Err(match error["error_code"].as_u64() {
             Some(5) => Error::InvalidToken,

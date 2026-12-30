@@ -561,7 +561,7 @@ impl Login {
         p.loading = Some(cx.spawn(async move |view, cx| {
             if let Some((session, fetch)) = refresh {
                 let page = renewal::execute(session, fetch, |updated| {
-                    view.update(cx, |this, _| this.remember(updated))
+                    view.update(cx, |this, cx| this.remember(updated, cx))
                         .map_err(|_| library::Error::Unavailable)
                 })
                 .await;

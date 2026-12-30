@@ -2866,7 +2866,6 @@ dependencies = [
  "ebur128",
  "embed-resource",
  "fastrand",
- "getrandom 0.3.4",
  "gpui",
  "gpui_platform",
  "image",

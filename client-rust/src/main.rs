@@ -215,13 +215,59 @@ impl Login {
         }
     }
 
-    fn remember(&mut self, session: &auth::Session) {
-        if matches!(self.session, LoginSession::Pending(_)) {
-            self.session = LoginSession::Pending(session.clone());
-            return;
+    fn remember(&mut self, session: &auth::Session, cx: &mut Context<Self>) {
+        if self.session.renew(session) {
+            self.save_session();
+            self.request_exchange_token(cx);
         }
-        self.session = LoginSession::Active(session.clone());
-        self.save_session();
+    }
+
+    // Sign-in works without it, but the session then ends with its access token.
+    fn request_exchange_token(&mut self, cx: &mut Context<Self>) {
+        let LoginSession::Active(session) = &self.session else {
+            return;
+        };
+        let session = session.clone();
+        self.desktop.renewal = None;
+        cx.spawn(async move |view, cx| {
+            let token = session.access_token.clone();
+            let mut attempts = 1;
+            let result = loop {
+                let session = session.clone();
+                let result = smol::unblock(move || renewal::exchange_token(&session)).await;
+                match result {
+                    Err(
+                        library::Error::Timeout
+                        | library::Error::Unavailable
+                        | library::Error::Http(_),
+                    ) if attempts < 5 => {
+                        attempts += 1;
+                        smol::Timer::after(Duration::from_secs(30)).await;
+                    }
+                    result => break result,
+                }
+            };
+            let _ = view.update(cx, |this, cx| {
+                let current = this.session.current();
+                if current.is_none_or(|s| s.access_token != token) {
+                    return;
+                }
+                // The previous exchange token stays in use if VK did not issue a new one.
+                let kept = current.is_some_and(|s| s.exchange_token.is_some());
+                this.desktop.renewal = Some(match result {
+                    Ok(exchange) => {
+                        if this.session.attach(&token, exchange) {
+                            this.save_session();
+                        }
+                        Ok(())
+                    }
+                    Err(_) if kept => Ok(()),
+                    Err(error) => Err(error),
+                });
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn restore(&mut self, cx: &mut Context<Self>) {
@@ -296,7 +342,7 @@ impl Login {
                     break;
                 };
                 let result = renewal::execute(session, fetch, |updated| {
-                    view.update(cx, |this, _| this.remember(updated))
+                    view.update(cx, |this, cx| this.remember(updated, cx))
                         .map_err(|_| library::Error::Unavailable)
                 })
                 .await;
@@ -340,7 +386,7 @@ impl Login {
                 session,
                 move |current| library::verify_profile(current, lang),
                 |updated| {
-                    view.update(cx, |this, _| this.remember(updated))
+                    view.update(cx, |this, cx| this.remember(updated, cx))
                         .map_err(|_| library::Error::Unavailable)
                 },
             )
@@ -370,19 +416,36 @@ impl Login {
             };
             // Persist immediately after verifying the account. A slow or
             // rejected music request must not delay or undo the login.
-            let Ok(Some(current)) = view.update(cx, |this, _| {
+            let Ok(Some(current)) = view.update(cx, |this, cx| {
                 if this.session.confirm(profile.user_id()) || this.desktop.session_save_error {
                     this.save_session();
                 }
-                this.session.current().cloned()
+                let current = this.session.current().cloned()?;
+                if current.exchange_token.is_none() {
+                    this.request_exchange_token(cx);
+                } else {
+                    this.desktop.renewal = Some(Ok(()));
+                }
+                Some(current)
             }) else {
                 return;
             };
-            let (library, last) = smol::unblock(move || {
-                let last = cache::last_track(profile.user_id());
-                (profile.load(&current, lang, refresh), last)
-            })
-            .await;
+            let load = {
+                let current = current.clone();
+                let profile = profile.clone();
+                move || {
+                    let last = cache::last_track(profile.user_id());
+                    (profile.load(&current, lang, refresh), last)
+                }
+            };
+            let (mut library, last) = smol::unblock(load).await;
+            // VK can accept the profile request and still reject the music one.
+            if let Some(reason) = library.tracks.as_ref().err().copied()
+                && let Ok(updated) = renewal::renew(current, reason).await
+            {
+                let _ = view.update(cx, |this, cx| this.remember(&updated, cx));
+                library = smol::unblock(move || profile.load(&updated, lang, refresh)).await;
+            }
             let _ = view.update(cx, |this, cx| {
                 this.signed_in(library, last, cx);
                 cx.notify();

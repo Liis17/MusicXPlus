@@ -228,7 +228,7 @@ impl Login {
                     session,
                     move |session| fetch(&client, session, lang, user, offset),
                     |updated| {
-                        view.update(cx, |this, _| this.remember(updated))
+                        view.update(cx, |this, cx| this.remember(updated, cx))
                             .map_err(|_| Error::Unavailable)
                     },
                 )

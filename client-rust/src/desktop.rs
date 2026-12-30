@@ -155,6 +155,7 @@ pub struct Desktop {
     account: u64,
     save_error: bool,
     pub session_save_error: bool,
+    pub renewal: Option<Result<(), library::Error>>,
     #[cfg(windows)]
     autostart: Autostart,
 }
@@ -1286,6 +1287,22 @@ impl Desktop {
                     .child(div().flex_1().min_w_0().child(t.label(s.tracks)))
                     .when_some(lib.total, |d, n| d.child(n.to_string()))
                     .child(refresh()),
+            )
+            .child(
+                line()
+                    .child(div().flex_1().min_w_0().child(t.label(s.renewal)))
+                    .child(match self.renewal {
+                        None => "…".to_owned(),
+                        Some(Ok(())) => s.on.to_owned(),
+                        // The code tells why VK did not allow the renewal.
+                        Some(Err(error)) => match error {
+                            library::Error::InvalidToken => format!("{} (VK 5)", s.off),
+                            library::Error::ExpiredToken => format!("{} (VK 1117)", s.off),
+                            library::Error::Vk(code) => format!("{} (VK {code})", s.off),
+                            library::Error::Http(code) => format!("{} (HTTP {code})", s.off),
+                            _ => s.off.to_owned(),
+                        },
+                    }),
             );
         let id = lib.user_id.to_string();
         let mut rows = section(
@@ -1298,6 +1315,7 @@ impl Desktop {
                     s.logout,
                     s.tracks,
                     s.refresh,
+                    s.renewal,
                 ]),
                 account,
             )],
