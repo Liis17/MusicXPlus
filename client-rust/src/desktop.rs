@@ -536,13 +536,6 @@ impl Desktop {
                 s.for_you,
                 "\u{e734}",
                 if t.dark { 0xf2bd76 } else { 0xb06a12 },
-            ))
-            .child(div().flex_1())
-            .child(nav(
-                Page::Settings,
-                s.settings,
-                "\u{e713}",
-                if t.dark { 0xc6d1df } else { 0x52647a },
             ));
         let title = match self.nav.page {
             Page::Music => s.music,
