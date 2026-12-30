@@ -662,6 +662,7 @@ impl Desktop {
         let content = div()
             .flex_1()
             .min_w_0()
+            .min_h_0()
             .flex()
             .flex_col()
             .relative()
@@ -971,13 +972,7 @@ impl Desktop {
 }
 
 impl Desktop {
-    fn settings(
-        &self,
-        lib: &Library,
-        t: Theme,
-        lang: Language,
-        cx: &mut Context<Login>,
-    ) -> gpui::Stateful<Div> {
+    fn settings(&self, lib: &Library, t: Theme, lang: Language, cx: &mut Context<Login>) -> Div {
         let s = lang.strings();
         let query = self.nav.search.text.trim().to_lowercase();
         let found = |texts: &[&str]| texts.iter().any(|v| v.to_lowercase().contains(&query));
@@ -1062,11 +1057,17 @@ impl Desktop {
                     cx.notify();
                 }))
         };
-        let container = div()
-            .id("settings-body")
-            .flex_1()
-            .overflow_y_scroll()
-            .child(div().h(px(1.)));
+        let weak = cx.weak_entity();
+        let body = |stack: Div, cx: &mut Context<Login>| {
+            let handle = self.nav.scroll.handle.0.borrow().base_handle.clone();
+            let list = div()
+                .id("settings-body")
+                .overflow_y_scroll()
+                .track_scroll(&handle)
+                .child(scroll_row(0, &weak, self.animations()).child(stack));
+            // Keep the scrollbar in the page padding, so the cards line up with the header.
+            self.scroll_area(list, t, cx).mr(px(-14.))
+        };
         let stack = div().flex().flex_col().gap(px(4.));
         let nothing = || {
             div()
@@ -1100,7 +1101,7 @@ impl Desktop {
                     ),
                 ],
             );
-            return container.child(
+            return body(
                 stack
                     .child(
                         div()
@@ -1130,6 +1131,7 @@ impl Desktop {
                     )
                     .when(account.is_empty(), |d| d.child(nothing()))
                     .children(account),
+                cx,
             );
         }
         let language_name = |lang| {
@@ -1299,7 +1301,7 @@ impl Desktop {
                 ),
             ],
         ));
-        container.child(
+        body(
             stack
                 .when(rows.is_empty(), |d| d.child(nothing()))
                 .children(rows)
@@ -1311,6 +1313,7 @@ impl Desktop {
                             .child(concat!("MusicX+  ", env!("CARGO_PKG_VERSION"))),
                     )
                 }),
+            cx,
         )
     }
 }
@@ -1904,17 +1907,20 @@ impl Desktop {
         })
     }
     fn scroll_list(&self, list: gpui::UniformList, t: Theme, cx: &mut Context<Login>) -> Div {
+        self.scroll_area(list.track_scroll(&self.nav.scroll.handle), t, cx)
+    }
+    fn scroll_area(
+        &self,
+        list: impl gpui::Styled + IntoElement,
+        t: Theme,
+        cx: &mut Context<Login>,
+    ) -> Div {
         let scroll = &self.nav.scroll;
-        let list = list
-            .track_scroll(&scroll.handle)
-            .flex_1()
-            .min_w_0()
-            .h_full();
         div()
             .flex()
             .flex_1()
             .min_h_0()
-            .child(list)
+            .child(list.flex_1().min_w_0().h_full())
             .child(scroll.bar(t.muted).on_mouse_down(
                 gpui::MouseButton::Left,
                 cx.listener(|a, event: &gpui::MouseDownEvent, _, cx| {
