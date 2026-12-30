@@ -25,9 +25,9 @@ use i18n::Language;
 gpui::actions!(musicx, [Quit, Submit]);
 
 use gpui::{
-    App, Bounds, Context, FontWeight, TitlebarOptions, Window, WindowAppearance,
-    WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowOptions, div, prelude::*,
-    px, rgb, rgba, size, svg,
+    App, Context, FontWeight, TitlebarOptions, Window, WindowAppearance,
+    WindowBackgroundAppearance, WindowControlArea, WindowOptions, div, prelude::*, px, rgb, rgba,
+    size, svg,
 };
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -1032,7 +1032,7 @@ fn main() {
             gpui::KeyBinding::new("ctrl-q", Quit, None),
             gpui::KeyBinding::new("enter", Submit, Some("Login")),
         ]);
-        let bounds = Bounds::centered(None, size(px(1280.), px(720.)), cx);
+        let desktop = desktop::Desktop::load();
         cx.open_window(
             WindowOptions {
                 titlebar: Some(TitlebarOptions {
@@ -1040,7 +1040,7 @@ fn main() {
                     appears_transparent: true,
                     ..Default::default()
                 }),
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_bounds: Some(desktop.window_bounds(cx)),
                 window_min_size: Some(size(px(420.), px(630.))),
                 window_background: WindowBackgroundAppearance::MicaBackdrop,
                 ..Default::default()
@@ -1054,10 +1054,18 @@ fn main() {
                         cx.notify();
                     })
                     .detach();
+                    cx.observe_window_bounds(window, |view, window, cx| {
+                        // A minimized window does not report whether it was maximized.
+                        if !tray::minimized(window) {
+                            view.remember_window(window.window_bounds(), cx);
+                        }
+                    })
+                    .detach();
+                    cx.on_release(|view, _| view.desktop.flush_prefs()).detach();
                     let focus = cx.focus_handle();
                     window.focus(&focus, cx);
                     Login {
-                        desktop: desktop::Desktop::load(),
+                        desktop,
                         pages: None,
                         language,
                         scramble: None,

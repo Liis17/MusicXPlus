@@ -553,6 +553,7 @@ impl Login {
                 if let Some(e) = &p.engine {
                     let _ = e.volume(p.volume);
                 }
+                self.remember_volume(cx);
             }
             Action::Seek(position) => p.seek(position),
             _ => return,

@@ -32,15 +32,23 @@ thread_local! {
     pub static MENU_LANGUAGE: Cell<Language> = const { Cell::new(Language::Russian) };
 }
 
+fn hwnd(window: &gpui::Window) -> Option<HWND> {
+    let handle = HasWindowHandle::window_handle(window).ok()?;
+    let RawWindowHandle::Win32(raw) = handle.as_raw() else {
+        return None;
+    };
+    Some(HWND(raw.hwnd.get() as _))
+}
+
+pub fn minimized(window: &gpui::Window) -> bool {
+    hwnd(window).is_some_and(|hwnd| unsafe { IsIconic(hwnd) }.as_bool())
+}
+
 pub fn install(window: &gpui::Window, language: Language) {
     MENU_LANGUAGE.set(language);
-    let Ok(handle) = HasWindowHandle::window_handle(window) else {
+    let Some(hwnd) = hwnd(window) else {
         return;
     };
-    let RawWindowHandle::Win32(raw) = handle.as_raw() else {
-        return;
-    };
-    let hwnd = HWND(raw.hwnd.get() as _);
     // The subclass runs on the GPUI window thread and retains no Rust references.
     unsafe {
         let recreated = RegisterWindowMessageW(w!("TaskbarCreated"));

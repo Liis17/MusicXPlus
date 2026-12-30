@@ -5,9 +5,17 @@ use crate::{
     library::{self, Library, Track, TrackSource},
     scramble, tray,
 };
-use gpui::{Context, Div, FontWeight, Pixels, Rgba, div, prelude::*, px, rgb, rgba};
+use gpui::{
+    Bounds, Context, Div, FontWeight, Pixels, Rgba, WindowBounds, div, prelude::*, px, rgb, rgba,
+    size,
+};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, fs, path::PathBuf, time::Instant};
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::PathBuf,
+    time::{Duration, Instant},
+};
 
 #[path = "catalog.rs"]
 mod catalog;
@@ -35,12 +43,29 @@ enum Tab {
     Albums,
     Artists,
 }
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(default)]
 struct Preferences {
     compact: bool,
     disable_animations: bool,
     quit_on_close: bool,
+    window_size: (f32, f32),
+    maximized: bool,
+    volume: f64,
+    unmuted: f64,
+}
+impl Default for Preferences {
+    fn default() -> Self {
+        Self {
+            compact: false,
+            disable_animations: false,
+            quit_on_close: false,
+            window_size: (1280., 720.),
+            maximized: false,
+            volume: 0.75,
+            unmuted: 0.75,
+        }
+    }
 }
 #[derive(Default)]
 struct Transition {
@@ -102,6 +127,7 @@ pub struct Desktop {
     collapse: Transition,
     account_menu: bool,
     prefs: Preferences,
+    pending_save: Option<gpui::Task<()>>,
     account: u64,
     save_error: bool,
     pub session_save_error: bool,
@@ -132,6 +158,38 @@ impl Login {
         self.desktop.save_error = self.language.save().is_err();
         self.scramble = self.desktop.animations().then(scramble::Scramble::new);
     }
+
+    pub(super) fn remember_window(&mut self, bounds: WindowBounds, cx: &mut Context<Self>) {
+        let (bounds, maximized) = match bounds {
+            WindowBounds::Windowed(bounds) => (bounds, false),
+            WindowBounds::Maximized(bounds) => (bounds, true),
+            WindowBounds::Fullscreen(_) => return,
+        };
+        let size = (bounds.size.width / px(1.), bounds.size.height / px(1.));
+        let prefs = &mut self.desktop.prefs;
+        if (prefs.window_size, prefs.maximized) != (size, maximized) {
+            prefs.window_size = size;
+            prefs.maximized = maximized;
+            self.save_later(cx);
+        }
+    }
+
+    pub(super) fn remember_volume(&mut self, cx: &mut Context<Self>) {
+        self.desktop.prefs.volume = self.desktop.player.volume;
+        self.desktop.prefs.unmuted = self.desktop.player.unmuted;
+        self.save_later(cx);
+    }
+
+    // Resizing and slider drags change preferences on every mouse move.
+    fn save_later(&mut self, cx: &mut Context<Self>) {
+        self.desktop.pending_save = Some(cx.spawn(async move |view, cx| {
+            smol::Timer::after(Duration::from_millis(500)).await;
+            let _ = view.update(cx, |this, cx| {
+                this.desktop.flush_prefs();
+                cx.notify();
+            });
+        }));
+    }
 }
 
 impl Desktop {
@@ -143,11 +201,30 @@ impl Desktop {
             ..Self::default()
         }
     }
+    pub fn window_bounds(&self, cx: &gpui::App) -> WindowBounds {
+        let (width, height) = self.prefs.window_size;
+        let bounds = Bounds::centered(None, size(px(width), px(height)), cx);
+        if self.prefs.maximized {
+            WindowBounds::Maximized(bounds)
+        } else {
+            WindowBounds::Windowed(bounds)
+        }
+    }
+    pub fn flush_prefs(&mut self) {
+        if self.pending_save.take().is_some() {
+            self.save_prefs();
+        }
+    }
+    fn save_prefs(&mut self) {
+        self.save_error = write("settings.json", &self.prefs).is_err();
+    }
     pub fn animations(&self) -> bool {
         !self.prefs.disable_animations
     }
     pub fn reset(&mut self) {
         self.player = Default::default();
+        self.player.volume = self.prefs.volume;
+        self.player.unmuted = self.prefs.unmuted;
         self.sliders = Default::default();
         self.track_slide = Default::default();
         self.nav = Navigation::default();
@@ -958,7 +1035,7 @@ impl Desktop {
                     change(&mut d.prefs);
                     tray::CLOSE_TO_TRAY
                         .store(!d.prefs.quit_on_close, std::sync::atomic::Ordering::Relaxed);
-                    d.save_error = write("settings.json", &d.prefs).is_err();
+                    d.save_prefs();
                     cx.notify();
                 }))
         };
@@ -1709,6 +1786,21 @@ mod tests {
         d.toggle_queue();
         d.toggle_queue();
         assert!(d.nav.page == Page::Settings);
+    }
+
+    #[test]
+    fn volume_survives_reset_and_old_settings_keep_the_defaults() {
+        let prefs = r#"{"compact":true,"volume":0.0,"unmuted":0.3}"#;
+        let mut d = Desktop {
+            prefs: serde_json::from_str(prefs).unwrap(),
+            ..Default::default()
+        };
+        d.open(1);
+        assert_eq!((d.player.volume, d.player.unmuted), (0., 0.3));
+        d.reset();
+        assert_eq!((d.player.volume, d.player.unmuted), (0., 0.3));
+        assert!(d.prefs.compact && !d.prefs.maximized);
+        assert_eq!(d.prefs.window_size, (1280., 720.));
     }
 
     #[test]
