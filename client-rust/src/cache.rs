@@ -119,6 +119,7 @@ mod tests {
             .map(|id| Track {
                 sources: Vec::new(),
                 restricted: false,
+                popup: None,
                 owner_id: Some(-22),
                 id: Some(id),
                 duration: None,

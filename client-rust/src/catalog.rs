@@ -135,7 +135,7 @@ impl Login {
         self.load_feed(
             |c| Some(&mut c.playlists),
             library::playlist_page,
-            |_, _| {},
+            |_, _| false,
             cx,
         );
     }
@@ -171,7 +171,7 @@ impl Login {
         + Clone
         + Send
         + 'static,
-        updated: impl Fn(&mut crate::player::Player, &Arc<Vec<T>>) + 'static,
+        resume_queue: impl Fn(&mut crate::player::Player, &Arc<Vec<T>>) -> bool + 'static,
         cx: &mut Context<Self>,
     ) {
         let State::SignedIn(lib) = &self.state else {
@@ -217,7 +217,9 @@ impl Login {
                     if !more {
                         target.task = None;
                     }
-                    updated(&mut this.desktop.player, &target.items);
+                    if resume_queue(&mut this.desktop.player, &target.items) {
+                        this.play_current(crate::player::PlayFrom::Next, cx);
+                    }
                     cx.notify();
                     more
                 }) else {

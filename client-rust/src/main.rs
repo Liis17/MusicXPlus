@@ -253,14 +253,18 @@ impl Login {
                         return false;
                     };
                     lib.append_page(result);
-                    if let Ok(tracks) = &lib.tracks {
+                    let resume = lib.tracks.as_ref().is_ok_and(|tracks| {
                         this.desktop
                             .player
-                            .extend_queue(&library::TrackSource::Library, tracks);
-                    }
+                            .extend_queue(&library::TrackSource::Library, tracks)
+                    });
                     Self::save_library(lib, cx);
+                    let more = lib.page_error.is_none() && lib.next.is_some();
+                    if resume {
+                        this.play_current(player::PlayFrom::Next, cx);
+                    }
                     cx.notify();
-                    lib.page_error.is_none() && lib.next.is_some()
+                    more
                 }) else {
                     break;
                 };
@@ -449,6 +453,10 @@ impl Login {
     }
 
     fn submit_code(&mut self, cx: &mut Context<Self>) {
+        if self.desktop.restriction_open() {
+            self.desktop.dismiss_restriction(cx);
+            return;
+        }
         let (auth, qr, image, expires, code) = match &mut self.state {
             State::Otp {
                 auth,
@@ -524,6 +532,12 @@ impl Login {
     fn key(&mut self, event: &gpui::KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if matches!(self.state, State::SignedIn(_)) {
             let key = event.keystroke.key.as_str();
+            if self.desktop.restriction_open() {
+                if key == "escape" && !event.is_held {
+                    self.desktop.dismiss_restriction(cx);
+                }
+                return;
+            }
             if key == "f11" || (key == "escape" && window.is_fullscreen()) {
                 if !event.is_held {
                     self.desktop.toggle_fullscreen(window, cx);
@@ -678,24 +692,25 @@ impl Login {
         };
         if let State::SignedIn(library) = &self.state {
             let theme = desktop::Theme::new(dark, accent, frame, window.viewport_size().width);
-            if window.is_fullscreen() {
-                return self.desktop.full_player(
+            let desktop = if window.is_fullscreen() {
+                self.desktop.full_player(
                     library,
                     theme,
                     text,
                     window.viewport_size().height / px(1.),
                     cx,
-                );
-            }
-            return self
-                .desktop
-                .render(library, theme, self.language, message, detail, cx)
-                .child(titlebar(
-                    window,
-                    dark,
-                    Some(self.desktop.title_menu(theme, cx)),
-                    self.desktop.title_search(theme, text, cx),
-                ));
+                )
+            } else {
+                self.desktop
+                    .render(library, theme, self.language, message, detail, cx)
+                    .child(titlebar(
+                        window,
+                        dark,
+                        Some(self.desktop.title_menu(theme, cx)),
+                        self.desktop.title_search(theme, text, cx),
+                    ))
+            };
+            return desktop.children(self.desktop.restriction_dialog(theme, text, cx));
         }
         let progress = |started: Instant| {
             let phase = (started.elapsed().as_secs_f32() / 1.4).fract();

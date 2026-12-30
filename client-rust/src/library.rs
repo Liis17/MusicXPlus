@@ -80,6 +80,32 @@ pub enum TrackSource {
     Similar(i64, i64),
 }
 
+#[derive(Clone, PartialEq)]
+pub struct RestrictionRequest {
+    track_code: String,
+    audio_id: String,
+}
+
+impl RestrictionRequest {
+    fn from_item(item: &serde_json::Value) -> Option<Box<Self>> {
+        let track_code = item["track_code"].as_str()?.trim();
+        let owner = item["owner_id"].as_i64()?;
+        let id = item["id"].as_i64()?;
+        let key = item["access_key"].as_str().unwrap_or_default();
+        (!track_code.is_empty()).then(|| {
+            Box::new(Self {
+                track_code: track_code.to_owned(),
+                audio_id: format!("{owner}_{id}_{key}"),
+            })
+        })
+    }
+}
+
+pub struct RestrictionMessage {
+    pub title: String,
+    pub text: String,
+}
+
 #[derive(Deserialize, Serialize, Clone, PartialEq)]
 pub struct Track {
     // Temporary URLs are only valid in the current session. Never persist them in SQLite.
@@ -87,6 +113,8 @@ pub struct Track {
     pub sources: Vec<crate::media_cache::Source>,
     #[serde(default)]
     pub restricted: bool,
+    #[serde(skip)]
+    pub popup: Option<Box<RestrictionRequest>>,
     #[serde(default, deserialize_with = "thumbnail")]
     pub thumb: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -288,6 +316,7 @@ enum Method<'a> {
     Playlists(u64, usize),
     Playlist(&'a PlaylistId, usize),
     Similar(i64, i64, usize),
+    Restriction(&'a RestrictionRequest),
 }
 
 fn collection(
@@ -400,6 +429,45 @@ pub fn same_tracks(a: &[Track], b: &[Track]) -> bool {
         })
 }
 
+// A repeated track can have incomplete metadata on one occurrence. Prefer
+// a valid source, then an explicit restriction, over a missing URL.
+pub fn matching_track(page: &[Track], key: Option<(i64, i64)>) -> Option<&Track> {
+    let key = key?;
+    page.iter()
+        .filter(|t| t.key() == Some(key))
+        .max_by_key(|t| (!t.sources.is_empty(), t.restricted))
+}
+
+// A page fetched to renew one URL may also change availability for other
+// cached rows. Do not replace the list, reorder duplicates or match by title.
+pub fn sync_restrictions(tracks: &mut Arc<Vec<Track>>, page: &[Track]) -> bool {
+    if tracks.is_empty() {
+        return false;
+    }
+    let mut updates = std::collections::HashMap::new();
+    for row in page {
+        let Some(key) = row.key() else { continue };
+        if !row.sources.is_empty() {
+            updates.insert(key, row);
+        } else if row.restricted {
+            updates.entry(key).or_insert(row);
+        }
+    }
+    let mut changed = false;
+    for i in 0..tracks.len() {
+        if let Some(row) = tracks[i].key().and_then(|k| updates.get(&k))
+            && tracks[i].restricted != row.restricted
+        {
+            let track = &mut Arc::make_mut(tracks)[i];
+            track.restricted = row.restricted;
+            track.popup.clone_from(&row.popup);
+            track.sources.clone_from(&row.sources);
+            changed = true;
+        }
+    }
+    changed
+}
+
 fn build_request(
     client: &Client,
     token: &str,
@@ -461,6 +529,11 @@ fn build_request(
                 ("count", PAGE_SIZE.to_string()),
             ]);
             "https://api.vk.ru/method/audio.getRecommendations"
+        }
+        Method::Restriction(popup) => {
+            params.push(("track_code", popup.track_code.clone()));
+            params.push(("audio_id", popup.audio_id.clone()));
+            "https://api.vk.ru/method/audio.getRestrictionPopup"
         }
     };
     crate::auth::api_headers(client.post(url))
@@ -641,13 +714,47 @@ fn parse_track(item: serde_json::Value) -> Result<Track, Error> {
     let restricted = sources.is_empty()
         && (restriction.is_object()
             || restriction == true
-            || restriction == 1
-            || restriction.as_str().is_some_and(|s| !s.is_empty()));
+            || restriction.as_u64().is_some_and(|code| code > 0)
+            || restriction
+                .as_str()
+                .is_some_and(|s| !matches!(s.trim(), "" | "0" | "false")));
+    let popup = if restricted {
+        RestrictionRequest::from_item(&item)
+    } else {
+        None
+    };
     let mut track: Track = serde_json::from_value(item).map_err(|_| Error::InvalidResponse)?;
     track.sources = sources;
     track.large_thumb = large_thumb;
     track.restricted = restricted;
+    track.popup = popup;
     Ok(track)
+}
+
+fn parse_restriction(body: serde_json::Value) -> Result<RestrictionMessage, Error> {
+    let data = response(body)?;
+    let field = |name: &str| data[name].as_str().unwrap_or_default().trim().to_owned();
+    let title = field("title");
+    let text = field("text");
+    if title.is_empty() && text.is_empty() {
+        return Err(Error::InvalidResponse);
+    }
+    Ok(RestrictionMessage { title, text })
+}
+
+pub fn restriction_popup(
+    client: &Client,
+    session: &crate::auth::Session,
+    lang: &str,
+    popup: &RestrictionRequest,
+) -> Result<RestrictionMessage, Error> {
+    parse_restriction(request(
+        client,
+        &session.access_token,
+        session.device_id.as_deref(),
+        lang,
+        Method::Restriction(popup),
+    )?)
 }
 
 fn parse_tracks(body: serde_json::Value) -> Result<Arc<Vec<Track>>, Error> {
@@ -976,6 +1083,69 @@ mod tests {
         assert_eq!(
             parse_tracks(json!({"response":{}})).err(),
             Some(Error::InvalidResponse)
+        );
+    }
+
+    #[test]
+    fn both_vk_restriction_codes_block_playback_and_popup_keys_stay_in_memory() {
+        for code in [1, 7] {
+            let track = parse_track(json!({
+                "id":9,"owner_id":-2,"artist":"A","title":"B","content_restricted":code,
+                "track_code":"marker+value","access_key":"private-key"
+            }))
+            .unwrap();
+            assert!(track.restricted);
+            let popup = track.popup.as_deref().unwrap();
+            let req = build_request(
+                &Client::new(),
+                "test",
+                None,
+                "ru",
+                Method::Restriction(popup),
+            )
+            .unwrap();
+            assert_eq!(req.url().path(), "/method/audio.getRestrictionPopup");
+            let body = std::str::from_utf8(req.body().unwrap().as_bytes().unwrap()).unwrap();
+            assert!(body.ends_with("track_code=marker%2Bvalue&audio_id=-2_9_private-key"));
+            let stored = serde_json::to_string(&track).unwrap();
+            assert!(!stored.contains("marker") && !stored.contains("private-key"));
+            let cached: Track = serde_json::from_str(&stored).unwrap();
+            assert!(cached.restricted && cached.popup.is_none());
+        }
+    }
+
+    #[test]
+    fn only_a_playable_refresh_lifts_a_saved_restriction() {
+        let item = json!({"id":8,"owner_id":3,"artist":"A","title":"B"});
+        let mut saved = parse_track(item.clone()).unwrap();
+        saved.restricted = true;
+        let mut rows = Arc::new(vec![saved.clone()]);
+        assert!(!sync_restrictions(
+            &mut rows,
+            &[parse_track(item.clone()).unwrap()]
+        ));
+        assert!(rows[0].restricted);
+        let mut playable = item;
+        playable["url"] = json!("https://audio.okcdn.ru/available.mp3");
+        let page = [parse_track(playable).unwrap(), saved];
+        assert!(!matching_track(&page, rows[0].key()).unwrap().restricted);
+        assert!(sync_restrictions(&mut rows, &page));
+        assert!(!rows[0].restricted && !rows[0].sources.is_empty());
+    }
+
+    #[test]
+    fn restriction_notice_keeps_a_title_only_response_and_ignores_unrelated_fields() {
+        let message =
+            parse_restriction(json!({"response":{"title":" Трек недоступен ", "icons":[]}}))
+                .unwrap();
+        assert_eq!(message.title, "Трек недоступен");
+        assert!(message.text.is_empty());
+        let message =
+            parse_restriction(json!({"response":{"title":"Title","text":"Details"}})).unwrap();
+        assert_eq!(message.text, "Details");
+        assert!(parse_restriction(json!({"response":{"title":null,"text":"  "}})).is_err());
+        assert!(
+            parse_restriction(json!({"error":{"error_code":7,"error_msg":"Internal"}})).is_err()
         );
     }
 

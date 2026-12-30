@@ -1,7 +1,7 @@
 use crate::{
     Login, State,
     audio::{self, Action, Engine, Event},
-    library::{self, Track},
+    library::{self, Track, matching_track},
     media_cache::{self, Location, Source},
     queue::Queue,
     renewal,
@@ -32,9 +32,15 @@ pub enum Phase {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Failure {
     NoSource,
-    Restricted,
     Request(library::Error),
     Windows(i32),
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum PlayFrom {
+    Click,
+    Previous,
+    Next,
 }
 
 enum Attempt {
@@ -51,6 +57,7 @@ pub struct Player {
     pub volume: f64,
     pub unmuted: f64,
     want_play: bool,
+    origin: PlayFrom,
     engine: Option<Engine>,
     events: Option<Task<()>>,
     clock: Option<Task<()>>,
@@ -71,6 +78,7 @@ impl Default for Player {
             volume: 0.75,
             unmuted: 0.75,
             want_play: false,
+            origin: PlayFrom::Next,
             engine: None,
             events: None,
             clock: None,
@@ -92,7 +100,7 @@ impl Drop for Player {
 impl Player {
     pub fn large_artwork(&self) -> Option<&str> {
         let track = self.queue.current()?;
-        let refreshed = matching_track(&self.page, track);
+        let refreshed = matching_track(&self.page, track.key());
         refreshed
             .and_then(|t| t.large_thumb.as_deref())
             .or(track.large_thumb.as_deref())
@@ -141,12 +149,33 @@ impl Player {
         let _ = engine.timeline(self.position, self.duration);
     }
 
-    pub fn extend_queue(&mut self, source: &library::TrackSource, tracks: &Arc<Vec<Track>>) {
-        let next = self.queue.has_next();
+    // Return true only if a newly blocked current track needs an immediate successor.
+    pub fn extend_queue(
+        &mut self,
+        source: &library::TrackSource,
+        tracks: &Arc<Vec<Track>>,
+    ) -> bool {
+        if source != &self.queue.source || self.queue.tracks.is_empty() {
+            return false;
+        }
+        let had_next = self.queue.has_next();
         self.queue.extend(source, tracks);
-        if !next && self.queue.has_next() {
+        // A reopened playlist may have the same size, a different order or
+        // only its first page. Match those updates by owner and track ID.
+        if !Arc::ptr_eq(&self.queue.tracks, tracks) {
+            library::sync_restrictions(&mut self.queue.tracks, tracks);
+        }
+        let removed = self.queue.current().is_some_and(|t| t.restricted);
+        let successor = self.queue.prune_restricted(false);
+        if removed {
+            if successor && self.playing() {
+                return true;
+            }
+            self.stop_after_skip();
+        } else if had_next != self.queue.has_next() {
             self.sync();
         }
+        false
     }
 
     fn begin(&mut self) {
@@ -158,7 +187,8 @@ impl Player {
         self.attempts.clear();
         self.attempts.push_back(Attempt::Disk);
         // A refreshed page can offer fewer formats than the original list.
-        let fresh = matching_track(&self.page, track).map_or(&[][..], |t| t.sources.as_slice());
+        let fresh =
+            matching_track(&self.page, track.key()).map_or(&[][..], |t| t.sources.as_slice());
         self.attempts.extend(
             fresh
                 .iter()
@@ -227,6 +257,20 @@ impl Player {
         self.sync();
     }
 
+    fn stop_after_skip(&mut self) {
+        let current = self.queue.current();
+        self.duration = current.and_then(|t| t.duration).unwrap_or(0) as f64;
+        if let Some(track) = current {
+            if let Some(engine) = &self.engine {
+                let _ = engine.metadata(track);
+            }
+        } else {
+            self.engine = None;
+            self.events = None;
+        }
+        self.stop(Phase::Finished);
+    }
+
     pub fn playing(&self) -> bool {
         self.phase == Phase::Playing || (self.phase == Phase::Loading && self.want_play)
     }
@@ -245,15 +289,8 @@ impl Player {
     }
 }
 
-fn matching_track<'a>(page: &'a [Track], track: &Track) -> Option<&'a Track> {
-    let key = track.key()?;
-    page.iter()
-        .filter(|t| t.key() == Some(key))
-        .max_by_key(|t| !t.sources.is_empty())
-}
-
 impl Login {
-    pub fn play_current(&mut self, cx: &mut Context<Self>) {
+    pub fn play_current(&mut self, origin: PlayFrom, cx: &mut Context<Self>) {
         let player = &mut self.desktop.player;
         if player.queue.current().is_none() {
             return;
@@ -263,6 +300,7 @@ impl Login {
             cx.notify();
             return;
         }
+        player.origin = origin;
         player.begin();
         self.desktop.cancel_seek();
         self.desktop.reveal_queue_track();
@@ -299,6 +337,39 @@ impl Login {
             });
         })
         .detach();
+    }
+
+    fn refreshed_sources(
+        &mut self,
+        page: Arc<Vec<Track>>,
+        track: &Track,
+        index: usize,
+        previous: Failure,
+        cx: &mut Context<Self>,
+    ) {
+        self.sync_restrictions(&page, cx);
+        let p = &mut self.desktop.player;
+        let origin = p.origin;
+        let can_continue = p.queue.prune_restricted(origin == PlayFrom::Previous);
+        let Some(fresh) = matching_track(&page, track.key()) else {
+            return self.attempt_source(previous, cx);
+        };
+        p.page = page.clone();
+        if !fresh.restricted {
+            p.attempts
+                .extend(fresh.sources.iter().cloned().map(Attempt::Link));
+            return self.attempt_source(previous, cx);
+        }
+        if origin != PlayFrom::Click && can_continue && p.want_play {
+            return self.play_current(origin, cx);
+        }
+        p.stop_after_skip();
+        if origin == PlayFrom::Click {
+            let source = p.queue.source.clone();
+            self.show_restriction(fresh.clone(), source, index, cx);
+        }
+        self.sync_player_cover(cx);
+        cx.notify();
     }
 
     fn attempt_source(&mut self, previous: Failure, cx: &mut Context<Self>) {
@@ -341,18 +412,7 @@ impl Login {
                         return;
                     }
                     match page {
-                        Ok(page) => {
-                            let mut reason = previous;
-                            if let Some(fresh) = matching_track(&page, &track) {
-                                if fresh.restricted {
-                                    reason = Failure::Restricted;
-                                }
-                                p.attempts
-                                    .extend(fresh.sources.iter().cloned().map(Attempt::Link));
-                                p.page = page;
-                            }
-                            this.attempt_source(reason, cx);
-                        }
+                        Ok(page) => this.refreshed_sources(page, &track, index, previous, cx),
                         Err(error) => this.attempt_source(Failure::Request(error), cx),
                     }
                 });
@@ -438,7 +498,7 @@ impl Login {
             Event::Ended(g) if g == p.generation => {
                 if p.queue.has_next() {
                     p.queue.cursor += 1;
-                    self.play_current(cx);
+                    self.play_current(PlayFrom::Next, cx);
                 } else {
                     p.stop(Phase::Finished);
                 }
@@ -460,24 +520,24 @@ impl Login {
                 if matches!(p.phase, Phase::Loading | Phase::Playing | Phase::Paused) {
                     p.set_playing(play, cx);
                 } else if play {
-                    self.play_current(cx);
+                    self.play_current(PlayFrom::Next, cx);
                 }
             }
             Action::Stop => p.stop(Phase::Finished),
             Action::Next if p.queue.has_next() => {
                 p.queue.cursor += 1;
-                self.play_current(cx);
+                self.play_current(PlayFrom::Next, cx);
             }
             Action::Previous if p.queue.current().is_some() => {
                 if p.position > 3. || p.queue.cursor == 0 {
                     if matches!(p.phase, Phase::Playing | Phase::Paused) {
                         p.seek(0.);
                     } else {
-                        self.play_current(cx);
+                        self.play_current(PlayFrom::Previous, cx);
                     }
                 } else {
                     p.queue.cursor -= 1;
-                    self.play_current(cx);
+                    self.play_current(PlayFrom::Previous, cx);
                 }
             }
             Action::Shuffle(on) => {
@@ -506,6 +566,49 @@ mod tests {
     use super::*;
 
     #[test]
+    fn reopening_a_list_prunes_new_blocks_without_restarting_the_current_track() {
+        let mut rows = Arc::new(
+            serde_json::from_str::<Vec<Track>>(
+                r#"[
+            {"owner_id":1,"id":1,"artist":"A","title":"One"},
+            {"owner_id":1,"id":2,"artist":"A","title":"Two"},
+            {"owner_id":1,"id":3,"artist":"A","title":"Three"},
+            {"owner_id":1,"id":4,"artist":"A","title":"Four"}
+        ]"#,
+            )
+            .unwrap(),
+        );
+        let source = library::TrackSource::Similar(2, 1);
+        let mut p = Player::default();
+        p.queue.start(
+            rows.clone(),
+            source.clone(),
+            vec![0, 1, 2, 3],
+            Some(1),
+            true,
+        );
+        p.phase = Phase::Playing;
+        p.position = 31.;
+        Arc::make_mut(&mut rows)[0].restricted = true;
+        Arc::make_mut(&mut rows)[2].restricted = true;
+        assert!(!p.extend_queue(&source, &rows));
+        assert_eq!(p.queue.order, [1, 3]);
+        assert_eq!(p.queue.cursor, 0);
+        assert!(p.playing());
+        assert_eq!(p.position, 31.);
+        let mut reordered = rows.as_ref().clone();
+        reordered[1].restricted = true;
+        reordered.swap(0, 1);
+        reordered.push(rows[0].clone());
+        assert!(p.extend_queue(&source, &Arc::new(reordered)));
+        assert_eq!(p.queue.order, [3]);
+        assert_eq!(p.queue.current().unwrap().id, Some(4));
+        Arc::make_mut(&mut rows)[3].restricted = true;
+        assert!(!p.extend_queue(&source, &rows));
+        assert!(p.queue.current().is_none() && !p.playing());
+    }
+
+    #[test]
     fn page_refresh_matches_owner_and_track_not_title_or_position() {
         let page: Vec<Track> = serde_json::from_str(
             r#"[
@@ -517,10 +620,10 @@ mod tests {
         .unwrap();
         let mut track = page[0].clone();
         track.owner_id = Some(5);
-        assert_eq!(matching_track(&page, &track).unwrap().title, "Updated");
-        assert!(matching_track(&page[..2], &track).is_none());
+        assert_eq!(matching_track(&page, track.key()).unwrap().title, "Updated");
+        assert!(matching_track(&page[..2], track.key()).is_none());
         track.owner_id = None;
-        assert!(matching_track(&page, &track).is_none());
+        assert!(matching_track(&page, track.key()).is_none());
     }
 
     #[test]

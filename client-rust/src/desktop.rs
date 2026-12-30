@@ -15,6 +15,8 @@ mod catalog;
 mod collection_grid;
 #[path = "player_ui.rs"]
 mod player_ui;
+#[path = "restriction.rs"]
+mod restriction;
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
 enum Page {
@@ -94,6 +96,7 @@ pub struct Desktop {
     sliders: player_ui::Sliders,
     nav: Navigation,
     catalog: catalog::Catalog,
+    restriction: Option<restriction::Dialog>,
     before_queue: Option<Navigation>,
     collapse: Transition,
     prefs: Preferences,
@@ -146,6 +149,7 @@ impl Desktop {
         self.sliders = Default::default();
         self.nav = Navigation::default();
         self.catalog = Default::default();
+        self.restriction = None;
         self.before_queue = None;
         self.collapse = Transition::default();
         self.account = 0;
@@ -1459,7 +1463,9 @@ impl Desktop {
                     .map(|i| {
                         let row = &rows[i];
                         let track = &tracks[row.index];
-                        let active = same_list
+                        let blocked = track.restricted;
+                        let active = !blocked
+                            && same_list
                             && selected == Some(row.index)
                             && (queue || current == track.key());
                         let album = track
@@ -1487,16 +1493,33 @@ impl Desktop {
                                         .child((i + 1).to_string()),
                                 )
                             })
-                            .hover(move |d| d.bg(t.hover));
+                            .when(blocked, |d| d.opacity(if t.dark { 0.52 } else { 0.56 }))
+                            .when(!blocked, |d| {
+                                d.cursor_pointer().hover(move |d| d.bg(t.hover))
+                            });
                         let art = track
                             .artwork()
                             .and_then(|url| covers.get(url, &client, &weak, cx));
                         if let Some(image) = art {
                             line = line.child(
                                 gpui::img(image)
+                                    .grayscale(blocked)
                                     .size(px(if compact { 30. } else { 38. }))
                                     .flex_shrink_0()
                                     .rounded(px(5.)),
+                            );
+                        } else if blocked {
+                            line = line.child(
+                                div()
+                                    .size(px(if compact { 30. } else { 38. }))
+                                    .flex_shrink_0()
+                                    .rounded(px(5.))
+                                    .bg(t.hover)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_color(t.muted)
+                                    .child(icon("\u{e8d6}", 17.)),
                             );
                         } else {
                             line = line.child(cover_at(
@@ -1543,35 +1566,40 @@ impl Desktop {
                             .map(|d| format!("{}:{:02}", d / 60, d % 60))
                             .unwrap_or_default();
                         let index = row.index;
-                        line.cursor_pointer()
-                            .when(!t.small, |d| {
-                                d.child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_color(t.muted)
-                                        .child(album.to_owned()),
-                                )
-                            })
-                            .child(div().w(px(16.)).flex_shrink_0().when(active, |d| {
-                                d.child(
-                                    icon(if playing { "\u{e995}" } else { "\u{e769}" }, 14.)
-                                        .text_color(t.accent),
-                                )
-                            }))
-                            .child(
+                        line.when(!t.small, |d| {
+                            d.child(
                                 div()
-                                    .w(px(42.))
-                                    .flex_shrink_0()
-                                    .text_right()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
                                     .text_color(t.muted)
-                                    .text_size(px(13.))
-                                    .child(duration),
+                                    .child(album.to_owned()),
                             )
-                            .on_click(move |_, _, cx| {
-                                let _ = view.update(cx, |app, cx| app.choose_track(index, cx));
-                            })
+                        })
+                        .child(
+                            div()
+                                .w(px(16.))
+                                .flex_shrink_0()
+                                .when(blocked, |d| d.child(icon("\u{e72e}", 14.)))
+                                .when(active, |d| {
+                                    d.child(
+                                        icon(if playing { "\u{e995}" } else { "\u{e769}" }, 14.)
+                                            .text_color(t.accent),
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .w(px(42.))
+                                .flex_shrink_0()
+                                .text_right()
+                                .text_color(t.muted)
+                                .text_size(px(13.))
+                                .child(duration),
+                        )
+                        .on_click(move |_, _, cx| {
+                            let _ = view.update(cx, |app, cx| app.choose_track(index, cx));
+                        })
                     })
                     .collect()
             });

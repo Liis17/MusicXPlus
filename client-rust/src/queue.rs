@@ -105,9 +105,29 @@ impl Queue {
         self.order
             .extend((self.tracks.len()..tracks.len()).filter(|&i| !tracks[i].restricted));
         self.tracks = tracks.clone();
-        if self.shuffled {
+        if self.shuffled && self.has_next() {
             fastrand::shuffle(&mut self.order[self.cursor + 1..]);
         }
+    }
+
+    // Keep the cursor attached to the same occurrence. If that one was
+    // removed, report whether a replacement exists in the requested direction.
+    pub fn prune_restricted(&mut self, backwards: bool) -> bool {
+        let blocked = self.current().is_some_and(|track| track.restricted);
+        let allowed = |&i: &usize| !self.tracks[i].restricted;
+        let before = self.order[..self.cursor]
+            .iter()
+            .copied()
+            .filter(allowed)
+            .count();
+        self.order.retain(allowed);
+        let target = if blocked && backwards {
+            before.checked_sub(1)
+        } else {
+            Some(before)
+        };
+        self.cursor = target.unwrap_or(0).min(self.order.len().saturating_sub(1));
+        target.is_some_and(|i| i < self.order.len())
     }
 
     pub fn detach(&mut self) {
@@ -174,6 +194,74 @@ mod tests {
         assert!(!q.start(list, TrackSource::Library, vec![1], None, false));
         assert_eq!(q.order, [2, 4]);
         assert_eq!(q.cursor, 1);
+    }
+
+    #[test]
+    fn late_restrictions_skip_in_order_and_preserve_the_playing_occurrence() {
+        let rows: Vec<Track> = serde_json::from_str(
+            r#"[
+            {"owner_id":1,"id":7,"artist":"B","title":"X"},
+            {"owner_id":2,"id":7,"artist":"B","title":"X"},
+            {"owner_id":1,"id":7,"artist":"B","title":"X"},
+            {"owner_id":1,"id":8,"artist":"B","title":"Y"},
+            {"owner_id":1,"id":9,"artist":"B","title":"Z"}
+        ]"#,
+        )
+        .unwrap();
+        let mut blocked = rows[0].clone();
+        blocked.restricted = true;
+        for (selected, backwards, found, expected) in [
+            (0, true, false, 1),
+            (2, false, true, 3),
+            (2, true, true, 1),
+            (3, false, true, 3),
+            (4, false, true, 4),
+        ] {
+            let mut q = Queue::default();
+            q.start(
+                Arc::new(rows.clone()),
+                TrackSource::Library,
+                (0..5).collect(),
+                Some(selected),
+                true,
+            );
+            let snapshot = q.tracks.clone();
+            assert!(crate::library::sync_restrictions(
+                &mut q.tracks,
+                std::slice::from_ref(&blocked)
+            ));
+            assert_eq!(q.prune_restricted(backwards), found);
+            assert_eq!(q.order, [1, 3, 4]);
+            assert_eq!(q.order[q.cursor], expected);
+            assert!(!snapshot[0].restricted);
+        }
+    }
+
+    #[test]
+    fn late_restriction_at_the_end_does_not_restart_the_last_allowed_song() {
+        let mut list = tracks(4);
+        let mut q = Queue::default();
+        q.start(
+            list.clone(),
+            TrackSource::Library,
+            vec![2, 0, 3, 1],
+            Some(1),
+            true,
+        );
+        q.shuffled = true;
+        Arc::make_mut(&mut q.tracks)[1].restricted = true;
+        assert!(!q.prune_restricted(false));
+        assert_eq!(q.order, [2, 0, 3]);
+        assert!(!q.has_next());
+        for entry in Arc::make_mut(&mut list) {
+            entry.restricted = true;
+        }
+        q.tracks = list;
+        assert!(!q.prune_restricted(false));
+        assert!(q.current().is_none() && q.order.is_empty());
+        q.shuffle(false);
+        q.shuffle(true);
+        assert!(q.current().is_none());
     }
 
     #[test]

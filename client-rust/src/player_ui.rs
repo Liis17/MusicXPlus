@@ -4,7 +4,7 @@ use super::*;
 mod full_player;
 use crate::{
     State,
-    player::{Failure, Phase},
+    player::{Failure, Phase, PlayFrom},
 };
 use gpui::{Bounds, MouseButton, MouseDownEvent, canvas, fill, point, size};
 use std::{cell::Cell, rc::Rc};
@@ -13,7 +13,6 @@ fn playback_error(t: Theme, s: &Strings, failure: Failure) -> gpui::AnyElement {
     use library::Error;
     let (label, code) = match failure {
         Failure::NoSource => return t.label(s.no_source),
-        Failure::Restricted => return t.label(s.track_restricted),
         Failure::Request(Error::Timeout) => return t.label(s.track_timeout),
         Failure::Request(Error::Http(n)) => (s.track_load_error, format!("HTTP {n}")),
         Failure::Request(Error::Vk(n)) => (s.track_load_error, format!("VK {n}")),
@@ -146,18 +145,21 @@ impl Login {
         let State::SignedIn(lib) = &self.state else {
             return;
         };
+        let Some((tracks, source)) = self.desktop.current_list(lib) else {
+            return;
+        };
+        let Some(track) = tracks.get(index) else {
+            return;
+        };
+        if track.restricted {
+            self.show_restriction(track.clone(), source, index, cx);
+            return;
+        }
         let queue_page = self.desktop.nav.page == Page::Queue;
         let q = &self.desktop.player.queue;
         let selected = q.order.get(q.cursor) == Some(&index)
             && (queue_page
-                || self
-                    .desktop
-                    .current_list(lib)
-                    .is_some_and(|(tracks, source)| {
-                        q.source == source
-                            && tracks.get(index).and_then(Track::key)
-                                == q.current().and_then(Track::key)
-                    }));
+                || (q.source == source && track.key() == q.current().and_then(Track::key)));
         if selected {
             self.control(Action::Toggle, cx);
         } else if queue_page {
@@ -165,7 +167,7 @@ impl Login {
             if let Some(pos) = q.order.iter().position(|&item| item == index)
                 && q.select(pos)
             {
-                self.play_current(cx);
+                self.play_current(PlayFrom::Click, cx);
             }
         } else {
             self.start_list(Some(index), cx);
@@ -200,7 +202,14 @@ impl Login {
             return;
         }
         self.desktop.catalog.playing = None;
-        self.play_current(cx);
+        self.play_current(
+            if index.is_some() {
+                PlayFrom::Click
+            } else {
+                PlayFrom::Next
+            },
+            cx,
+        );
     }
 }
 
