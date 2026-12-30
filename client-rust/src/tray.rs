@@ -260,6 +260,10 @@ unsafe extern "system" fn messages(
                 }
                 return LRESULT(0);
             }
+            _ if msg != 0 && msg == crate::instance::show_message() => {
+                restore(hwnd);
+                return LRESULT(0);
+            }
             WM_NCDESTROY => {
                 let _ = Shell_NotifyIconW(NIM_DELETE, &icon(hwnd));
                 let _ = RemoveWindowSubclass(hwnd, Some(messages), id);

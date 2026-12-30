@@ -13,6 +13,8 @@ mod desktop;
 mod i18n;
 #[cfg(windows)]
 mod identity;
+#[cfg(windows)]
+mod instance;
 mod library;
 #[cfg(windows)]
 mod loudness;
@@ -1180,6 +1182,14 @@ impl Render for Login {
 }
 
 fn main() {
+    #[cfg(windows)]
+    if !instance::claim() {
+        // Autostart does not open a window that is already in the tray.
+        if !autostart::starts_in_tray() {
+            instance::show_running();
+        }
+        return;
+    }
     media_cache::init();
     let app = gpui_platform::application();
     #[cfg(target_os = "macos")]
