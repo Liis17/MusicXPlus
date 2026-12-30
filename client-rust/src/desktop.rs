@@ -25,10 +25,13 @@ pub static HIDE_ON_CLOSE: std::sync::atomic::AtomicBool = std::sync::atomic::Ato
 mod catalog;
 #[path = "collection_grid.rs"]
 mod collection_grid;
+#[path = "dialog.rs"]
+pub(crate) mod dialog;
 #[path = "player_ui.rs"]
 mod player_ui;
 #[path = "restriction.rs"]
 mod restriction;
+use dialog::Confirm;
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
 enum Page {
@@ -143,6 +146,7 @@ pub struct Desktop {
     nav: Navigation,
     catalog: catalog::Catalog,
     restriction: Option<restriction::Dialog>,
+    confirm: Option<Confirm>,
     before_queue: Option<Navigation>,
     collapse: Transition,
     account_menu: bool,
@@ -259,6 +263,7 @@ impl Desktop {
         self.nav = Navigation::default();
         self.catalog = Default::default();
         self.restriction = None;
+        self.confirm = None;
         self.before_queue = None;
         self.collapse = Transition::default();
         self.account_menu = false;
@@ -884,7 +889,7 @@ impl Desktop {
                         .absolute()
                         .top(px(crate::DESKTOP_TITLE_HEIGHT))
                         .right_0()
-                        .w(px(180.))
+                        .w(px(212.))
                         .rounded(px(8.))
                         .p(px(4.))
                         .shadow_md()
@@ -905,9 +910,14 @@ impl Desktop {
                             "\u{e713}",
                             Page::Settings,
                         ))
+                        .child(div().h(px(1.)).mx(px(-4.)).my(px(4.)).bg(t.edge))
                         .child(
-                            item("account-logout", s.logout, "\u{f3b1}", false)
-                                .on_click(cx.listener(|a, _, _, cx| a.logout(cx))),
+                            item("account-logout", s.logout_account, "\u{f3b1}", false)
+                                .on_click(cx.listener(|a, _, _, cx| a.ask(Confirm::Logout, cx))),
+                        )
+                        .child(
+                            item("account-quit", s.close_app, "\u{e7e8}", false)
+                                .on_click(cx.listener(|a, _, _, cx| a.ask(Confirm::Quit, cx))),
                         ),
                 ))
             })
@@ -1115,7 +1125,7 @@ impl Desktop {
         let logout = || {
             t.button(s.logout)
                 .id("logout")
-                .on_click(cx.listener(|a, _, _, cx| a.logout(cx)))
+                .on_click(cx.listener(|a, _, _, cx| a.ask(Confirm::Logout, cx)))
         };
         if self.nav.page == Page::Profile {
             let account = section(

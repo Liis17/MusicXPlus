@@ -510,6 +510,10 @@ impl Login {
     }
 
     fn submit_code(&mut self, cx: &mut Context<Self>) {
+        if self.desktop.confirming() {
+            self.accept(cx);
+            return;
+        }
         if self.desktop.restriction_open() {
             self.desktop.dismiss_restriction(cx);
             return;
@@ -592,6 +596,12 @@ impl Login {
     fn key(&mut self, event: &gpui::KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if matches!(self.state, State::SignedIn(_)) {
             let key = event.keystroke.key.as_str();
+            if self.desktop.confirming() {
+                if key == "escape" && !event.is_held {
+                    self.desktop.dismiss_confirm(cx);
+                }
+                return;
+            }
             if self.desktop.restriction_open() {
                 if key == "escape" && !event.is_held {
                     self.desktop.dismiss_restriction(cx);
@@ -783,7 +793,9 @@ impl Login {
                         Some(self.desktop.title_account(library, theme, text, cx)),
                     ))
             };
-            return desktop.children(self.desktop.restriction_dialog(theme, text, cx));
+            return desktop
+                .children(self.desktop.restriction_dialog(theme, text, cx))
+                .children(self.desktop.confirm_dialog(theme, text, cx));
         }
         let progress = |started: Instant| {
             let phase = (started.elapsed().as_secs_f32() / 1.4).fract();
