@@ -73,7 +73,6 @@ pub struct Strings {
     #[cfg(target_os = "macos")]
     pub no_engine: &'static str,
     pub device_error: &'static str,
-    pub shuffle: &'static str,
     pub profile: &'static str,
     pub settings: &'static str,
     pub all_tracks: &'static str,
@@ -89,7 +88,6 @@ pub struct Strings {
     pub albums: &'static str,
     pub search: &'static str,
     pub search_similar: &'static str,
-    pub search_queue: &'static str,
     pub search_settings: &'static str,
     pub search_profile: &'static str,
     pub search_vk: &'static str,
@@ -214,7 +212,6 @@ const RU: Strings = Strings {
     #[cfg(target_os = "macos")]
     no_engine: "Звук пока недоступен",
     device_error: "Ошибка воспроизведения",
-    shuffle: "Перемешать",
     profile: "Профиль",
     settings: "Настройки",
     all_tracks: "Треки",
@@ -230,7 +227,6 @@ const RU: Strings = Strings {
     albums: "Альбомы",
     search: "Поиск в моей музыке",
     search_similar: "Поиск в подборке",
-    search_queue: "Поиск в очереди",
     search_settings: "Поиск в настройках",
     search_profile: "Поиск в профиле",
     search_vk: "Поиск в VK",
@@ -362,7 +358,6 @@ const EN: Strings = Strings {
     #[cfg(target_os = "macos")]
     no_engine: "Audio unavailable",
     device_error: "Playback error",
-    shuffle: "Shuffle",
     profile: "Profile",
     settings: "Settings",
     all_tracks: "Tracks",
@@ -378,7 +373,6 @@ const EN: Strings = Strings {
     albums: "Albums",
     search: "Search my music",
     search_similar: "Search this mix",
-    search_queue: "Search the queue",
     search_settings: "Search settings",
     search_profile: "Search profile",
     search_vk: "Search VK",

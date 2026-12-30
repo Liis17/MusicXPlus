@@ -422,7 +422,9 @@ impl Login {
         player.origin = origin;
         player.begin();
         self.desktop.cancel_seek();
-        self.desktop.reveal_queue_track();
+        if origin == PlayFrom::Click {
+            self.desktop.rewind_queue();
+        }
         self.sync_player_cover(cx);
         self.attempt_source(Failure::NoSource, cx);
     }
@@ -717,7 +719,9 @@ impl Login {
     pub fn play_current(&mut self, origin: PlayFrom, cx: &mut Context<Self>) {
         self.desktop.player.select_silent(origin);
         self.desktop.cancel_seek();
-        self.desktop.reveal_queue_track();
+        if origin == PlayFrom::Click {
+            self.desktop.rewind_queue();
+        }
         cx.notify();
     }
 
@@ -757,7 +761,7 @@ impl Login {
             Action::Shuffle(on) => {
                 p.queue.shuffle(on);
                 p.sync();
-                self.desktop.reveal_queue_track();
+                self.desktop.rewind_queue();
             }
             Action::Volume(volume) => {
                 p.volume = volume.clamp(0., 1.);

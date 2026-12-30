@@ -83,8 +83,6 @@ impl Desktop {
         let mut search = std::mem::take(&mut self.nav.search);
         search.active = false;
         search.selecting = false;
-        // The queue may have been opened from an older search. Do not return to it.
-        self.before_queue = None;
         self.navigate(Page::Search);
         self.nav.search = search;
         self.catalog.based_on = query.clone();
@@ -93,8 +91,7 @@ impl Desktop {
     }
 
     pub(super) fn remote_tracks(&self) -> bool {
-        self.nav.page != Page::Queue
-            && self.catalog.source != TrackSource::Library
+        self.catalog.source != TrackSource::Library
             && !(self.nav.tab == Tab::Albums
                 && self.catalog.selection.items.is_empty()
                 && !self.catalog.selection.loading())
@@ -104,9 +101,6 @@ impl Desktop {
         &'a self,
         lib: &'a Library,
     ) -> Option<(&'a Arc<Vec<Track>>, TrackSource)> {
-        if self.nav.page == Page::Queue && self.player.queue.current().is_some() {
-            return Some((&self.player.queue.tracks, self.player.queue.source.clone()));
-        }
         if self.remote_tracks() {
             return Some((&self.catalog.selection.items, self.catalog.source.clone()));
         }
@@ -119,14 +113,8 @@ impl Desktop {
 
 impl Login {
     pub(super) fn show_page(&mut self, page: Page, cx: &mut Context<Self>) {
-        let returning = self
-            .desktop
-            .before_queue
-            .as_ref()
-            .is_some_and(|n| n.page == page);
         self.desktop.navigate(page);
         if page == Page::ForYou
-            && !returning
             && let State::SignedIn(lib) = &self.state
         {
             let current = self.desktop.player.queue.current();
@@ -305,21 +293,17 @@ mod tests {
     fn enter_opens_vk_results_from_any_page_and_replaces_older_ones() {
         let mut d = Desktop::default();
         assert!(!d.open_search());
-        for page in [Page::Music, Page::Settings, Page::Search, Page::Queue] {
+        for page in [Page::Music, Page::Settings, Page::Search] {
             d.navigate(page);
             let query = format!("query {}", page as usize);
             d.nav.search.text = format!(" {query} ");
             assert!(!d.open_search());
             d.nav.search.active = true;
             assert!(d.open_search());
-            assert!(d.nav.page == Page::Search && d.before_queue.is_none());
+            assert!(d.nav.page == Page::Search);
             assert!(d.catalog.source == TrackSource::Search(query) && d.remote_tracks());
             assert!(!d.nav.search.active && d.nav.search.text.starts_with(" query"));
         }
-        let shown = d.catalog.source.clone();
-        d.toggle_queue();
-        d.toggle_queue();
-        assert!(d.nav.page == Page::Search && d.catalog.source == shown);
         d.navigate(Page::Music);
         assert!(d.catalog.source == TrackSource::Library && d.nav.search.text.is_empty());
     }
@@ -345,9 +329,6 @@ mod tests {
         assert_eq!(desktop.rows(&tracks).len(), 1);
         desktop.catalog.selection.append(Ok((tracks.clone(), None)));
         assert_eq!(desktop.rows(&tracks).len(), 2);
-        desktop.toggle_queue();
-        desktop.toggle_queue();
-        assert_eq!(desktop.collect_rows(&tracks, false).len(), 2);
         desktop.close_group();
         assert_eq!(desktop.rows(&tracks).len(), 1);
         assert!(desktop.catalog.selection.items.is_empty());

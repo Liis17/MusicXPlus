@@ -222,20 +222,12 @@ impl Login {
             self.show_restriction(track.clone(), source, index, cx);
             return;
         }
-        let queue_page = self.desktop.nav.page == Page::Queue;
         let q = &self.desktop.player.queue;
         let selected = q.order.get(q.cursor) == Some(&index)
-            && (queue_page
-                || (q.source == source && track.key() == q.current().and_then(Track::key)));
+            && q.source == source
+            && track.key() == q.current().and_then(Track::key);
         if selected {
             self.control(Action::Toggle, cx);
-        } else if queue_page {
-            let q = &mut self.desktop.player.queue;
-            if let Some(pos) = q.order.iter().position(|&item| item == index)
-                && q.select(pos)
-            {
-                self.play_current(PlayFrom::Click, cx);
-            }
         } else {
             self.start_list(Some(index), cx);
         }
@@ -485,13 +477,13 @@ impl Desktop {
     }
 
     fn queue_button(&self, t: Theme, cx: &Context<Login>) -> gpui::Stateful<Div> {
-        let open = self.nav.page == Page::Queue && !t.stage;
+        let open = self.queue_open() && !t.stage;
         button("queue", "\u{e8fd}", t, true, open).on_click(cx.listener(|a, _, window, cx| {
             if window.is_fullscreen() {
                 a.desktop.toggle_fullscreen(window, cx);
-                a.desktop.navigate(Page::Queue);
+                a.desktop.show_queue(true);
             } else {
-                a.desktop.toggle_queue();
+                a.desktop.show_queue(!a.desktop.queue_open());
             }
             cx.notify();
         }))

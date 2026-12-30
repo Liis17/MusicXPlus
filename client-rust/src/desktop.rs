@@ -29,6 +29,8 @@ mod collection_grid;
 pub(crate) mod dialog;
 #[path = "player_ui.rs"]
 mod player_ui;
+#[path = "queue_panel.rs"]
+mod queue_panel;
 #[path = "restriction.rs"]
 mod restriction;
 use dialog::Confirm;
@@ -38,7 +40,6 @@ enum Page {
     #[default]
     Music,
     ForYou,
-    Queue,
     Profile,
     Settings,
     Search,
@@ -147,8 +148,10 @@ pub struct Desktop {
     catalog: catalog::Catalog,
     restriction: Option<restriction::Dialog>,
     confirm: Option<Confirm>,
-    before_queue: Option<Navigation>,
     collapse: Transition,
+    queue: Transition,
+    queue_scroll: crate::scroll::Scroll,
+    small_window: bool,
     account_menu: bool,
     prefs: Preferences,
     pending_save: Option<gpui::Task<()>>,
@@ -265,8 +268,9 @@ impl Desktop {
         self.catalog = Default::default();
         self.restriction = None;
         self.confirm = None;
-        self.before_queue = None;
         self.collapse = Transition::default();
+        self.queue = Transition::default();
+        self.queue_scroll = Default::default();
         self.account_menu = false;
         self.account = 0;
     }
@@ -283,41 +287,10 @@ impl Desktop {
             page,
             ..Default::default()
         };
-        if page == Page::Queue {
-            if self.nav.page == Page::Queue {
-                return;
-            }
-            self.nav.end_drag();
-            self.nav.search.active = false;
-            self.nav.menu = None;
-            self.before_queue = Some(std::mem::replace(&mut self.nav, next));
-        } else if let Some(saved) = self.before_queue.take().filter(|n| n.page == page) {
-            self.nav = saved;
-        } else {
-            self.catalog.close_selection(&self.player.queue);
-            self.nav = next;
-        }
+        self.uncover_page();
+        self.catalog.close_selection(&self.player.queue);
+        self.nav = next;
         self.nav.page_entry.begin(1., 0., animate);
-        self.reveal_queue_track();
-    }
-
-    fn toggle_queue(&mut self) {
-        let page = self.before_queue.as_ref().map_or(Page::Queue, |n| n.page);
-        self.navigate(page);
-    }
-
-    pub fn reveal_queue_track(&self) {
-        if self.nav.page == Page::Queue
-            && let Some(row) = self
-                .queue_rows()
-                .iter()
-                .position(|row| row.count == self.player.queue.cursor + 1)
-        {
-            self.nav
-                .scroll
-                .handle
-                .scroll_to_item(row, gpui::ScrollStrategy::Nearest);
-        }
     }
 
     pub fn editing_search(&self) -> bool {
@@ -366,12 +339,15 @@ impl Desktop {
             cx.notify();
             return;
         }
-        if self.nav.page == Page::Queue
-            && event.keystroke.key == "escape"
-            && !self.nav.search.active
-            && self.nav.search.text.is_empty()
+        if event.keystroke.key == "escape"
+            && self.queue_open()
+            && (self.small_window
+                || self.nav.menu.is_none()
+                    && self.nav.group.is_none()
+                    && !self.nav.search.active
+                    && self.nav.search.text.is_empty())
         {
-            self.toggle_queue();
+            self.show_queue(false);
             cx.notify();
             return;
         }
@@ -397,14 +373,18 @@ impl Desktop {
         }
         if n.search.text != old {
             n.search_changed();
+            self.uncover_page();
         }
         cx.notify();
     }
 
     pub fn animate(&mut self, window: &gpui::Window) {
         let now = Instant::now();
+        self.small_window = is_small(window.viewport_size().width);
         let mut moving = self.nav.scroll.advance();
+        moving |= self.queue_scroll.advance();
         moving |= self.collapse.advance(now, 0.21);
+        moving |= self.queue.advance(now, 0.21);
         moving |= self.nav.page_entry.advance(now, 0.18);
         moving |= self.nav.tab_entry.advance(now, 0.16);
         let backwards = self.player.origin == crate::player::PlayFrom::Previous;
@@ -447,6 +427,9 @@ pub struct Theme {
     small: bool,
     dark: bool,
 }
+fn is_small(width: Pixels) -> bool {
+    width < px(660.)
+}
 impl Theme {
     pub fn new(dark: bool, accent: Rgba, frame: Option<scramble::Frame>, width: Pixels) -> Self {
         Self {
@@ -456,7 +439,7 @@ impl Theme {
             stage: false,
             dark,
             narrow: width < px(860.),
-            small: width < px(660.),
+            small: is_small(width),
             ink: rgb(if dark { 0xffffff } else { 0x191919 }),
             muted: rgb(if dark { 0xc7c7c7 } else { 0x565656 }),
             card: rgba(if dark { 0xffffff0e } else { 0xffffffb0 }),
@@ -588,12 +571,20 @@ impl Desktop {
         let title = match self.nav.page {
             Page::Music => s.music,
             Page::ForYou => s.for_you,
-            Page::Queue => s.queue,
             Page::Profile => s.profile,
             Page::Settings => s.app,
             Page::Search => s.search_page,
         };
-        let queue = self.nav.page == Page::Queue;
+        let queue_width = self.queue_width(t);
+        let covered = t.small && self.queue_open();
+        let window = t;
+        let mut t = t;
+        t.width -= sidebar;
+        if !t.small {
+            t.width -= queue_width;
+        }
+        t.small |= t.width < 596.;
+        t.narrow |= t.small;
         let music = !matches!(self.nav.page, Page::Profile | Page::Settings);
         let inset = px(if t.small { 12. } else { 32. });
         let header = div()
@@ -602,25 +593,6 @@ impl Desktop {
             .gap(px(12.))
             .mb(px(18.))
             .when(music, |d| d.pr(inset))
-            .when(queue, |d| {
-                d.child(
-                    div()
-                        .id("back-from-queue")
-                        .size(px(32.))
-                        .flex_shrink_0()
-                        .rounded(px(5.))
-                        .flex()
-                        .justify_center()
-                        .items_center()
-                        .cursor_pointer()
-                        .hover(move |d| d.bg(t.hover))
-                        .child(icon("\u{e72b}", 16.))
-                        .on_click(cx.listener(|a, _, _, cx| {
-                            a.desktop.toggle_queue();
-                            cx.notify();
-                        })),
-                )
-            })
             .child(
                 div()
                     .flex_1()
@@ -629,38 +601,6 @@ impl Desktop {
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(t.label(title)),
             )
-            .when(queue && !self.player.queue.order.is_empty(), |d| {
-                let on = self.player.queue.shuffled;
-                d.when(!t.small, |d| {
-                    let q = &self.player.queue;
-                    d.child(
-                        div()
-                            .id("reveal-current")
-                            .flex()
-                            .items_center()
-                            .gap(px(8.))
-                            .text_color(t.muted)
-                            .hover(move |d| d.text_color(t.accent))
-                            .cursor_pointer()
-                            .child(icon("\u{e995}", 15.))
-                            .child(format!("{} / {}", q.cursor + 1, q.order.len()))
-                            .on_click(cx.listener(|a, _, _, cx| {
-                                a.desktop.reveal_queue_track();
-                                cx.notify();
-                            })),
-                    )
-                })
-                .child(
-                    t.button(s.shuffle)
-                        .id("shuffle-queue")
-                        .gap(px(8.))
-                        .child(icon("\u{e8b1}", 15.))
-                        .when(on, |b| b.bg(t.accent.opacity(0.16)).text_color(t.accent))
-                        .on_click(
-                            cx.listener(move |a, _, _, cx| a.control(Action::Shuffle(!on), cx)),
-                        ),
-                )
-            })
             .when(
                 self.nav.page == Page::Music
                     && self.nav.tab == Tab::Tracks
@@ -734,22 +674,27 @@ impl Desktop {
             } else {
                 self.settings(lib, t, lang, cx).into_any_element()
             });
-        self.surface(t, cx)
+        let content = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .overflow_hidden()
+            .rounded_tl(px(10.))
+            .bg(rgba(if t.dark { 0xffffff06 } else { 0xffffff55 }))
+            .child(content);
+        let area = div().flex().flex_1().min_h_0().child(side);
+        self.surface(window, cx)
             .pt(px(crate::DESKTOP_TITLE_HEIGHT))
-            .child(
-                div().flex().flex_1().min_h_0().child(side).child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .flex_1()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .rounded_tl(px(10.))
-                        .bg(rgba(if t.dark { 0xffffff06 } else { 0xffffff55 }))
-                        .child(content),
-                ),
-            )
-            .child(self.mini_player(lib, t, s, cx))
+            .child(if covered {
+                area.child(self.queue_panel(lib, window, s, None, cx))
+            } else {
+                let panel = (!window.small && queue_width > 0.)
+                    .then(|| self.queue_panel(lib, window, s, Some(queue_width), cx));
+                area.child(content.when(panel.is_some(), |d| d.rounded_tr(px(10.))))
+                    .children(panel)
+            })
+            .child(self.mini_player(lib, window, s, cx))
     }
 
     fn surface(&self, t: Theme, cx: &mut Context<Login>) -> Div {
@@ -766,13 +711,15 @@ impl Desktop {
                     a.drag_slider(event.position.x, event.pressed_button.is_none(), cx);
                     return;
                 }
+                let queue = &mut a.desktop.queue_scroll;
                 let nav = &mut a.desktop.nav;
                 if event.pressed_button != Some(gpui::MouseButton::Left) {
                     nav.end_drag();
+                    queue.end_drag();
                 } else if nav.search.selecting {
                     nav.search.pointer(event.position.x, true);
                     cx.notify();
-                } else if nav.scroll.drag(event.position.y) {
+                } else if nav.scroll.drag(event.position.y) || queue.drag(event.position.y) {
                     cx.notify();
                 }
             }))
@@ -780,6 +727,7 @@ impl Desktop {
                 gpui::MouseButton::Left,
                 cx.listener(|a, e: &gpui::MouseUpEvent, _, cx| {
                     a.desktop.nav.end_drag();
+                    a.desktop.queue_scroll.end_drag();
                     a.drag_slider(e.position.x, true, cx);
                 }),
             )
@@ -787,6 +735,7 @@ impl Desktop {
                 gpui::MouseButton::Left,
                 cx.listener(|a, e: &gpui::MouseUpEvent, _, cx| {
                     a.desktop.nav.end_drag();
+                    a.desktop.queue_scroll.end_drag();
                     a.drag_slider(e.position.x, true, cx);
                 }),
             )
@@ -930,7 +879,6 @@ impl Desktop {
         let hint = match self.nav.page {
             Page::Music => s.search,
             Page::ForYou => s.search_similar,
-            Page::Queue => s.search_queue,
             Page::Profile => s.search_profile,
             Page::Settings => s.search_settings,
             Page::Search => s.search_vk,
@@ -1107,9 +1055,9 @@ impl Desktop {
                 .id("settings-body")
                 .overflow_y_scroll()
                 .track_scroll(&handle)
-                .child(scroll_row(0, &weak, self.animations()).child(stack));
+                .child(scroll_row(0, &weak, self.animations(), page_scroll).child(stack));
             // Keep the scrollbar in the page padding, so the cards line up with the header.
-            self.scroll_area(list, t, cx).mr(px(-14.))
+            scroll_area(&self.nav.scroll, page_scroll, list, t, cx).mr(px(-14.))
         };
         let stack = div().flex().flex_col().gap(px(4.));
         let nothing = || {
@@ -1453,7 +1401,7 @@ fn group(track: &Track, tab: Tab) -> Option<(String, String)> {
 }
 struct Row {
     index: usize,
-    // Tracks in a collection, or the position in the queue.
+    // Tracks in a collection.
     count: usize,
 }
 
@@ -1473,27 +1421,13 @@ fn matches(track: &Track, query: &str) -> bool {
 
 impl Desktop {
     // Only these pages list the tracks being filtered. On the others the text describes
-    // settings, queue entries or a request to VK, and must not limit what gets played.
+    // settings or a request to VK, and must not limit what gets played.
     fn list_filter(&self) -> String {
         if matches!(self.nav.page, Page::Music | Page::ForYou) {
             self.nav.search.text.trim().to_lowercase()
         } else {
             String::new()
         }
-    }
-
-    fn queue_rows(&self) -> Vec<Row> {
-        let query = self.nav.search.text.trim().to_lowercase();
-        let q = &self.player.queue;
-        q.order
-            .iter()
-            .enumerate()
-            .filter(|(_, index)| matches(&q.tracks[**index], &query))
-            .map(|(position, &index)| Row {
-                index,
-                count: position + 1,
-            })
-            .collect()
     }
 
     fn rows(&self, tracks: &[Track]) -> Vec<Row> {
@@ -1538,12 +1472,23 @@ impl Desktop {
     }
 }
 
-fn scroll_row(i: usize, weak: &gpui::WeakEntity<Login>, smooth: bool) -> gpui::Stateful<Div> {
+type ScrollOf = fn(&mut Desktop) -> &mut crate::scroll::Scroll;
+
+fn page_scroll(desktop: &mut Desktop) -> &mut crate::scroll::Scroll {
+    &mut desktop.nav.scroll
+}
+
+fn scroll_row(
+    i: usize,
+    weak: &gpui::WeakEntity<Login>,
+    smooth: bool,
+    which: ScrollOf,
+) -> gpui::Stateful<Div> {
     let scroll_view = weak.clone();
     div().id(("row", i)).when(smooth, |d| {
         d.on_scroll(move |event, _, cx| {
             let _ = scroll_view.update(cx, |app, cx| {
-                if app.desktop.nav.scroll.wheel(event.delta) {
+                if which(&mut app.desktop).wheel(event.delta) {
                     cx.stop_propagation();
                     cx.notify();
                 }
@@ -1681,7 +1626,6 @@ impl Desktop {
                         }))
                 }),
             );
-        let queue = n.page == Page::Queue;
         let body = div()
             .flex_1()
             .min_h_0()
@@ -1754,7 +1698,7 @@ impl Desktop {
                     ),
             );
         }
-        if playlists || !queue && self.catalog.source != TrackSource::Library {
+        if playlists || self.catalog.source != TrackSource::Library {
             let (empty, loading, error) = if playlists {
                 let list = &self.catalog.playlists;
                 (list.items.is_empty(), list.loading(), list.error)
@@ -1835,16 +1779,10 @@ impl Desktop {
                 ),
             );
         };
-        let rows = if queue {
-            self.queue_rows()
-        } else {
-            self.rows(tracks)
-        };
+        let rows = self.rows(tracks);
         let count = rows.len();
         body.child(if rows.is_empty() {
-            pane.child(center(if queue && self.player.queue.order.is_empty() {
-                s.empty_queue
-            } else if n.page == Page::Search {
+            pane.child(center(if n.page == Page::Search {
                 s.no_results
             } else if tracks.is_empty() && source != TrackSource::Library {
                 s.no_tracks
@@ -1885,13 +1823,13 @@ impl Desktop {
                         let active = !blocked
                             && same_list
                             && selected == Some(row.index)
-                            && (queue || current == track.key());
+                            && current == track.key();
                         let album = track
                             .album
                             .as_ref()
                             .and_then(|a| a.title.as_deref())
                             .unwrap_or_default();
-                        let mut line = scroll_row(i, &weak, smooth)
+                        let mut line = scroll_row(i, &weak, smooth, page_scroll)
                             .flex()
                             .items_center()
                             .w_full()
@@ -1901,16 +1839,6 @@ impl Desktop {
                             .rounded(px(5.))
                             .when(i % 2 == 0, |d| d.bg(t.card.opacity(0.4)))
                             .when(active, |d| d.bg(t.accent.opacity(0.12)))
-                            .when(queue && !t.small, |d| {
-                                d.child(
-                                    div()
-                                        .w(px(38.))
-                                        .text_center()
-                                        .text_size(px(13.))
-                                        .text_color(if active { t.accent } else { t.muted })
-                                        .child(row.count.to_string()),
-                                )
-                            })
                             .when(blocked, |d| d.opacity(if t.dark { 0.52 } else { 0.56 }))
                             .when(!blocked, |d| {
                                 d.cursor_pointer().hover(move |d| d.bg(t.hover))
@@ -2025,28 +1953,29 @@ impl Desktop {
         })
     }
     fn scroll_list(&self, list: gpui::UniformList, t: Theme, cx: &mut Context<Login>) -> Div {
-        self.scroll_area(list.track_scroll(&self.nav.scroll.handle), t, cx)
+        let list = list.track_scroll(&self.nav.scroll.handle);
+        scroll_area(&self.nav.scroll, page_scroll, list, t, cx)
     }
-    fn scroll_area(
-        &self,
-        list: impl gpui::Styled + IntoElement,
-        t: Theme,
-        cx: &mut Context<Login>,
-    ) -> Div {
-        let scroll = &self.nav.scroll;
-        div()
-            .flex()
-            .flex_1()
-            .min_h_0()
-            .child(list.flex_1().min_w_0().h_full())
-            .child(scroll.bar(t.muted).on_mouse_down(
-                gpui::MouseButton::Left,
-                cx.listener(|a, event: &gpui::MouseDownEvent, _, cx| {
-                    a.desktop.nav.scroll.begin_drag(event.position.y);
-                    cx.notify();
-                }),
-            ))
-    }
+}
+fn scroll_area(
+    scroll: &crate::scroll::Scroll,
+    which: ScrollOf,
+    list: impl gpui::Styled + IntoElement,
+    t: Theme,
+    cx: &mut Context<Login>,
+) -> Div {
+    div()
+        .flex()
+        .flex_1()
+        .min_h_0()
+        .child(list.flex_1().min_w_0().h_full())
+        .child(scroll.bar(t.muted).on_mouse_down(
+            gpui::MouseButton::Left,
+            cx.listener(move |a, event: &gpui::MouseDownEvent, _, cx| {
+                which(&mut a.desktop).begin_drag(event.position.y);
+                cx.notify();
+            }),
+        ))
 }
 
 #[cfg(test)]
@@ -2054,46 +1983,31 @@ mod tests {
     use super::*;
 
     #[test]
-    fn queue_returns_to_the_previous_tab_search_and_scroll_without_changing_playback() {
+    fn queue_panel_keeps_the_open_page_and_covers_it_only_in_a_small_window() {
         let mut d = Desktop::default();
+        d.prefs.disable_animations = true;
         d.select_tab(Tab::Albums);
         d.nav.search.text = "альбом".into();
-        d.nav.search.active = true;
         let list = d.nav.scroll.handle.0.clone();
-        d.toggle_queue();
-        assert!(d.nav.page == Page::Queue && d.nav.search.text.is_empty());
-        d.player.queue.shuffle(true);
-        d.toggle_queue();
-        assert!(d.nav.page == Page::Music && d.nav.tab == Tab::Albums);
+        d.show_queue(true);
+        assert!(d.queue_open() && d.nav.tab == Tab::Albums);
         assert_eq!(d.nav.search.text, "альбом");
-        assert!(!d.nav.search.active && d.player.queue.shuffled);
         assert!(std::rc::Rc::ptr_eq(&d.nav.scroll.handle.0, &list));
-        d.toggle_queue();
         d.navigate(Page::Settings);
-        d.toggle_queue();
-        d.toggle_queue();
-        assert!(d.nav.page == Page::Settings);
+        assert!(d.queue_open());
+        d.small_window = true;
+        d.navigate(Page::Music);
+        assert!(!d.queue_open());
     }
 
     #[test]
-    fn queue_search_keeps_positions_and_other_pages_never_limit_playback() {
+    fn only_track_pages_limit_playback_by_the_search_text() {
         let tracks: Vec<Track> = serde_json::from_str(
             r#"[{"artist":"A","title":"One"},{"artist":"B","title":"Two"},{"artist":"B","title":"Six"}]"#,
         )
         .unwrap();
         let mut d = Desktop::default();
-        d.player.queue.start(
-            std::sync::Arc::new(tracks.clone()),
-            TrackSource::Library,
-            vec![2, 0, 1],
-            Some(2),
-            false,
-        );
-        d.toggle_queue();
-        d.nav.search.text = " b ".into();
-        let rows: Vec<_> = d.queue_rows().iter().map(|r| (r.index, r.count)).collect();
-        assert_eq!(rows, [(2, 1), (1, 3)]);
-        for page in [Page::Queue, Page::Settings, Page::Profile, Page::Search] {
+        for page in [Page::Settings, Page::Profile, Page::Search] {
             d.navigate(page);
             d.nav.search.text = "b one".into();
             assert_eq!(d.collect_rows(&tracks, false).len(), 3);
