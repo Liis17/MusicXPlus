@@ -122,6 +122,7 @@ fn titlebar(
     let field = px(360.).min(width - leading - trailing);
     // Keep the search outside the draggable hitboxes and clear of the avatar and caption buttons.
     let left = ((width - field) * 0.5).min(width - field - trailing);
+    let version = account.is_some() && width - left - field - trailing >= px(64.);
     let drag = || div().h_full().window_control_area(Drag);
     let brand = menu.is_some() && width >= px(720.);
     let start = drag().flex().items_center().when(brand, |d| {
@@ -160,15 +161,26 @@ fn titlebar(
         .flex()
         .items_center()
         .when_some(menu, |bar, menu| bar.child(menu))
-        .child(if search.is_some() {
-            start.w(left - leading)
-        } else {
-            start.flex_1()
+        .child(start.w(left - leading))
+        .child(match search {
+            Some(search) => div().w(field).child(search),
+            None => drag().w(field),
         })
-        .when_some(search, |bar, search| {
-            bar.child(div().w(field).child(search))
-                .child(drag().flex_1())
-        })
+        .child(
+            drag()
+                .flex()
+                .flex_1()
+                .items_center()
+                .justify_end()
+                .when(version, |d| {
+                    d.pr(px(8.)).child(
+                        div()
+                            .text_size(px(12.))
+                            .opacity(0.3)
+                            .child(env!("CARGO_PKG_VERSION")),
+                    )
+                }),
+        )
         .children(account)
         .child(control(Min, "\u{e921}"))
         .child(control(Max, if max { "\u{e923}" } else { "\u{e922}" }))
