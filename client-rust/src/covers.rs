@@ -83,11 +83,12 @@ impl Covers {
             })
             .await;
             let Some(cache) = cache.upgrade() else { return };
-            let _ = view.update(cx, |this, cx| {
+            let _ = view.update(cx, |_this, cx| {
                 let mut images = cache.borrow_mut();
                 images.pending.remove(&url);
+                #[cfg(windows)]
                 if image.is_some()
-                    && this
+                    && _this
                         .desktop
                         .player
                         .queue
@@ -95,7 +96,7 @@ impl Covers {
                         .and_then(|t| t.artwork())
                         == Some(url.as_str())
                 {
-                    this.sync_player_cover(cx);
+                    _this.sync_player_cover(cx);
                 }
                 images.ready.push_front((url, image));
                 let capacity = if large { 2 } else { 128 };

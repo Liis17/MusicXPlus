@@ -1,9 +1,9 @@
 use crate::{
     Language, Login,
-    audio::Action,
     i18n::Strings,
     library::{self, Library, Track, TrackSource},
-    scramble, tray,
+    player::Action,
+    scramble,
 };
 use gpui::{
     Bounds, Context, Div, FontWeight, Pixels, Rgba, WindowBounds, div, prelude::*, px, rgb, rgba,
@@ -16,6 +16,8 @@ use std::{
     path::PathBuf,
     time::{Duration, Instant},
 };
+
+pub static HIDE_ON_CLOSE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
 #[path = "catalog.rs"]
 mod catalog;
@@ -143,11 +145,7 @@ pub struct Desktop {
 }
 
 fn path(file: &str) -> Option<PathBuf> {
-    Some(
-        PathBuf::from(std::env::var_os("LOCALAPPDATA")?)
-            .join("MusicXPlus")
-            .join(file),
-    )
+    Some(crate::paths::data()?.join(file))
 }
 fn read<T: serde::de::DeserializeOwned + Default>(file: &str) -> T {
     path(file)
@@ -161,9 +159,12 @@ fn write(file: &str, value: &impl Serialize) -> std::io::Result<()> {
     fs::write(file, serde_json::to_vec(value)?)
 }
 impl Login {
-    pub(super) fn switch_language(&mut self) {
+    pub(super) fn switch_language(&mut self, _cx: &mut gpui::App) {
         self.language = self.language.other();
-        tray::MENU_LANGUAGE.set(self.language);
+        #[cfg(windows)]
+        crate::tray::MENU_LANGUAGE.set(self.language);
+        #[cfg(target_os = "macos")]
+        crate::macos::menus(self.language, _cx);
         self.desktop.save_error = self.language.save().is_err();
         self.scramble = self.desktop.animations().then(scramble::Scramble::new);
     }
@@ -204,7 +205,7 @@ impl Login {
 impl Desktop {
     pub fn load() -> Self {
         let prefs: Preferences = read("settings.json");
-        tray::CLOSE_TO_TRAY.store(!prefs.quit_on_close, std::sync::atomic::Ordering::Relaxed);
+        HIDE_ON_CLOSE.store(!prefs.quit_on_close, std::sync::atomic::Ordering::Relaxed);
         Self {
             prefs,
             ..Self::default()
@@ -362,7 +363,7 @@ impl Desktop {
                 cx.notify();
                 return;
             }
-        } else if k.modifiers.control && k.key == "f" {
+        } else if k.modifiers.secondary(cx) && k.key == "f" {
             n.search.select_all();
         } else if n.search.active {
             n.search.key(event, cx);
@@ -392,6 +393,13 @@ impl Desktop {
     }
 }
 
+#[cfg(target_os = "macos")]
+#[path = "macos_icons.rs"]
+mod macos_icons;
+#[cfg(target_os = "macos")]
+use macos_icons::icon;
+
+#[cfg(windows)]
 fn icon(glyph: &'static str, size: f32) -> Div {
     div()
         .font_family("Segoe Fluent Icons")
@@ -723,7 +731,7 @@ impl Desktop {
             .size_full()
             .flex()
             .flex_col()
-            .font_family("Segoe UI")
+            .font_family(crate::UI_FONT)
             .text_size(px(14.))
             .line_height(px(20.))
             .text_color(t.ink)
@@ -771,10 +779,13 @@ impl Desktop {
     pub fn title_menu(&self, t: Theme, cx: &mut Context<Login>) -> Div {
         let slot = div().w(px(64.)).flex().items_center().justify_center();
         if t.narrow {
-            return slot
+            #[cfg(windows)]
+            let slot = slot
                 .h_full()
-                .window_control_area(gpui::WindowControlArea::Drag)
-                .child(icon("\u{e8d6}", 20.).text_color(t.accent));
+                .window_control_area(gpui::WindowControlArea::Drag);
+            #[cfg(target_os = "macos")]
+            let slot = crate::macos::drag_area(slot);
+            return slot.child(icon("\u{e8d6}", 20.).text_color(t.accent));
         }
         slot.child(
             div()
@@ -932,7 +943,13 @@ impl Desktop {
                     .child(self.nav.search.editor(t.accent)),
             )
             .when(self.nav.search.text.is_empty() && !active, |d| {
-                d.child(div().text_size(px(12.)).text_color(t.muted).child("Ctrl+F"))
+                d.child(div().text_size(px(12.)).text_color(t.muted).child(
+                    if cfg!(target_os = "macos") {
+                        "⌘F"
+                    } else {
+                        "Ctrl+F"
+                    },
+                ))
             })
             .when(!self.nav.search.text.is_empty(), |d| {
                 d.child(
@@ -1050,7 +1067,7 @@ impl Desktop {
                 .on_click(cx.listener(move |a, _, _, cx| {
                     let d = &mut a.desktop;
                     change(&mut d.prefs);
-                    tray::CLOSE_TO_TRAY
+                    HIDE_ON_CLOSE
                         .store(!d.prefs.quit_on_close, std::sync::atomic::Ordering::Relaxed);
                     d.save_prefs();
                     cx.notify();
@@ -1176,7 +1193,7 @@ impl Desktop {
                                     if a.language != option {
                                         // The text matched rows in the previous language.
                                         a.desktop.nav.search = Default::default();
-                                        a.switch_language();
+                                        a.switch_language(cx);
                                     }
                                     cx.notify();
                                 }))
@@ -1215,8 +1232,8 @@ impl Desktop {
         rows.extend(section(
             s.behavior,
             vec![(
-                found(&[s.tray, s.tray_hint]),
-                row("\u{e921}", s.tray, Some(s.tray_hint)).child(toggle(
+                found(&[s.hide_on_close, s.hide_on_close_hint]),
+                row("\u{e921}", s.hide_on_close, Some(s.hide_on_close_hint)).child(toggle(
                     "tray",
                     !self.prefs.quit_on_close,
                     |p| p.quit_on_close = !p.quit_on_close,
@@ -1802,7 +1819,7 @@ impl Desktop {
                                 .w(px(16.))
                                 .flex_shrink_0()
                                 .when(blocked, |d| d.child(icon("\u{e72e}", 14.)))
-                                .when(active, |d| {
+                                .when(active && cfg!(windows), |d| {
                                     d.child(
                                         icon(if playing { "\u{e995}" } else { "\u{e769}" }, 14.)
                                             .text_color(t.accent),

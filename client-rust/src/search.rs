@@ -63,7 +63,7 @@ impl Search {
     pub fn key(&mut self, event: &KeyDownEvent, cx: &mut App) {
         let k = &event.keystroke;
         let selection = self.selection();
-        if k.modifiers.control {
+        if k.modifiers.secondary(cx) {
             match k.key.as_str() {
                 "a" => self.select_all(),
                 "c" | "x" if !selection.is_empty() => {
@@ -83,7 +83,7 @@ impl Search {
             }
             return;
         }
-        if k.modifiers.alt {
+        if k.modifiers.alt || k.modifiers.control {
             return;
         }
         let shift = k.modifiers.shift;
