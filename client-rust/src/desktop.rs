@@ -71,20 +71,20 @@ impl Default for Preferences {
     }
 }
 #[derive(Default)]
-struct Transition {
-    value: f32,
-    target: f32,
+pub(crate) struct Transition {
+    pub(crate) value: f32,
+    pub(crate) target: f32,
     start: Option<(Instant, f32)>,
 }
 
 impl Transition {
-    fn begin(&mut self, from: f32, target: f32, animated: bool) {
+    pub(crate) fn begin(&mut self, from: f32, target: f32, animated: bool) {
         self.value = if animated { from } else { target };
         self.target = target;
         self.start = (self.value != target).then(|| (Instant::now(), from));
     }
 
-    fn advance(&mut self, now: Instant, duration: f32) -> bool {
+    pub(crate) fn advance(&mut self, now: Instant, duration: f32) -> bool {
         let Some((start, from)) = self.start else {
             return false;
         };
