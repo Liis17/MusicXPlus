@@ -1,0 +1,349 @@
+use crate::{library::Track, media_cache::Location};
+use async_channel::Sender;
+use std::path::Path;
+use windows::{
+    Foundation::{TimeSpan, TypedEventHandler, Uri},
+    Media::{
+        Core::MediaSource,
+        MediaPlaybackStatus, MediaPlaybackType,
+        Playback::{MediaPlaybackSession, MediaPlayer, MediaPlayerFailedEventArgs},
+        PlaybackPositionChangeRequestedEventArgs, ShuffleEnabledChangeRequestedEventArgs,
+        Streaming::Adaptive::AdaptiveMediaSource,
+        SystemMediaTransportControls as Controls, SystemMediaTransportControlsButton as Button,
+        SystemMediaTransportControlsButtonPressedEventArgs,
+        SystemMediaTransportControlsTimelineProperties as Timeline,
+    },
+    Storage::{
+        StorageFile,
+        Streams::{DataWriter, InMemoryRandomAccessStream, RandomAccessStreamReference},
+    },
+    core::{HSTRING, Result},
+};
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Action {
+    Play,
+    Pause,
+    Toggle,
+    Stop,
+    Previous,
+    Next,
+    Seek(f64),
+    Shuffle(bool),
+    Volume(f64),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Event {
+    Command(Action),
+    Opened(u64),
+    Ended(u64),
+    Failed(u64, i32),
+}
+
+pub struct Engine {
+    player: MediaPlayer,
+    session: MediaPlaybackSession,
+    controls: Option<Controls>,
+    output: Sender<Event>,
+    opened: Option<i64>,
+    ended: Option<i64>,
+    failed: Option<i64>,
+}
+
+fn seconds(t: TimeSpan) -> f64 {
+    (t.Duration.max(0) as f64) / 10_000_000.
+}
+
+fn time(seconds: f64) -> TimeSpan {
+    TimeSpan {
+        Duration: (seconds.max(0.) * 10_000_000.) as i64,
+    }
+}
+
+async fn local_file(path: &Path) -> Result<StorageFile> {
+    StorageFile::GetFileFromPathAsync(&HSTRING::from(path.as_os_str()))?.await
+}
+
+pub async fn source(location: &Location) -> Result<MediaSource> {
+    match location {
+        Location::File(path) => MediaSource::CreateFromStorageFile(&local_file(path).await?),
+        Location::Stream(url) => MediaSource::CreateFromUri(&Uri::CreateUri(&url.as_str().into())?),
+        Location::Manifest { url, mime, bytes } => {
+            let uri = Uri::CreateUri(&url.as_str().into())?;
+            manifest(&uri, mime, bytes)
+                .await
+                .or_else(|_| MediaSource::CreateFromUri(&uri))
+        }
+    }
+}
+
+// Let Windows resolve the segments against the original URI, including when
+// the server advertised the playlist itself as an MP3 or a generic binary file.
+async fn manifest(uri: &Uri, mime: &str, bytes: &[u8]) -> Result<MediaSource> {
+    let stream = InMemoryRandomAccessStream::new()?;
+    let writer = DataWriter::CreateDataWriter(&stream.GetOutputStreamAt(0)?)?;
+    writer.WriteBytes(bytes)?;
+    writer.StoreAsync()?.await?;
+    writer.DetachStream()?;
+    let result = AdaptiveMediaSource::CreateFromStreamAsync(
+        &stream.GetInputStreamAt(0)?,
+        uri,
+        &mime.into(),
+    )?
+    .await?;
+    MediaSource::CreateFromAdaptiveMediaSource(&result.MediaSource()?)
+}
+
+pub async fn thumbnail(path: &Path) -> Result<RandomAccessStreamReference> {
+    RandomAccessStreamReference::CreateFromFile(&local_file(path).await?)
+}
+
+// WinRT callbacks run outside GPUI. Only the UI task owns and changes the queue.
+fn system_controls(player: &MediaPlayer, events: &Sender<Event>) -> Result<Controls> {
+    let controls = player.SystemMediaTransportControls()?;
+    let tx = events.clone();
+    controls.ButtonPressed(&TypedEventHandler::<
+        Controls,
+        SystemMediaTransportControlsButtonPressedEventArgs,
+    >::new(move |_, args| {
+        let action = match args.ok()?.Button()? {
+            Button::Play => Action::Play,
+            Button::Pause => Action::Pause,
+            Button::Previous => Action::Previous,
+            Button::Next => Action::Next,
+            Button::Stop => Action::Stop,
+            _ => return Ok(()),
+        };
+        let _ = tx.try_send(Event::Command(action));
+        Ok(())
+    }))?;
+    let tx = events.clone();
+    controls.PlaybackPositionChangeRequested(&TypedEventHandler::<
+        Controls,
+        PlaybackPositionChangeRequestedEventArgs,
+    >::new(move |_, args| {
+        let pos = seconds(args.ok()?.RequestedPlaybackPosition()?);
+        let _ = tx.try_send(Event::Command(Action::Seek(pos)));
+        Ok(())
+    }))?;
+    let tx = events.clone();
+    controls.ShuffleEnabledChangeRequested(&TypedEventHandler::<
+        Controls,
+        ShuffleEnabledChangeRequestedEventArgs,
+    >::new(move |_, args| {
+        let shuffle = args.ok()?.RequestedShuffleEnabled()?;
+        let _ = tx.try_send(Event::Command(Action::Shuffle(shuffle)));
+        Ok(())
+    }))?;
+    player.CommandManager()?.SetIsEnabled(false)?;
+    controls.SetIsPlayEnabled(true)?;
+    controls.SetIsPauseEnabled(true)?;
+    controls.SetIsStopEnabled(true)?;
+    controls.SetIsPreviousEnabled(true)?;
+    controls.SetIsEnabled(true)?;
+    Ok(controls)
+}
+
+impl Engine {
+    pub fn new(output: Sender<Event>, volume: f64) -> Result<Self> {
+        let player = MediaPlayer::new()?;
+        player.SetAutoPlay(false)?;
+        player.SetVolume(volume)?;
+        let session = player.PlaybackSession()?;
+        // A machine with system media controls disabled should still play audio locally.
+        let controls = system_controls(&player, &output).ok();
+        Ok(Self {
+            player,
+            session,
+            controls,
+            output,
+            opened: None,
+            ended: None,
+            failed: None,
+        })
+    }
+
+    pub fn reset(&mut self) {
+        if let Some(token) = self.opened.take() {
+            let _ = self.player.RemoveMediaOpened(token);
+        }
+        if let Some(token) = self.ended.take() {
+            let _ = self.player.RemoveMediaEnded(token);
+        }
+        if let Some(token) = self.failed.take() {
+            let _ = self.player.RemoveMediaFailed(token);
+        }
+        let _ = self.player.Pause();
+        let _ = self.player.SetSource(None);
+    }
+
+    pub fn open(&mut self, source: &MediaSource, generation: u64) -> Result<()> {
+        let tx = self.output.clone();
+        self.opened = Some(
+            self.player
+                .MediaOpened(&TypedEventHandler::new(move |_, _| {
+                    let _ = tx.try_send(Event::Opened(generation));
+                    Ok(())
+                }))?,
+        );
+        let tx = self.output.clone();
+        self.ended = Some(
+            self.player
+                .MediaEnded(&TypedEventHandler::new(move |_, _| {
+                    let _ = tx.try_send(Event::Ended(generation));
+                    Ok(())
+                }))?,
+        );
+        let tx = self.output.clone();
+        self.failed = Some(self.player.MediaFailed(&TypedEventHandler::<
+            MediaPlayer,
+            MediaPlayerFailedEventArgs,
+        >::new(move |_, args| {
+            // ErrorMessage can contain the signed media URL. Keep only the HRESULT.
+            let code = args
+                .ok()
+                .and_then(|a| a.ExtendedErrorCode())
+                .map_or(0, |e| e.0);
+            let _ = tx.try_send(Event::Failed(generation, code));
+            Ok(())
+        }))?);
+        self.player.SetSource(source)
+    }
+
+    pub fn play(&self) -> Result<()> {
+        self.player.Play()
+    }
+    pub fn pause(&self) -> Result<()> {
+        self.player.Pause()
+    }
+    pub fn volume(&self, value: f64) -> Result<()> {
+        self.player.SetVolume(value.clamp(0., 1.))
+    }
+    pub fn position(&self) -> Option<f64> {
+        self.session.Position().ok().map(seconds)
+    }
+    pub fn duration(&self) -> Option<f64> {
+        self.session
+            .NaturalDuration()
+            .ok()
+            .map(seconds)
+            .filter(|t| *t > 0.)
+    }
+
+    pub fn seek(&self, value: f64) -> bool {
+        self.session.CanSeek().unwrap_or(false) && self.session.SetPosition(time(value)).is_ok()
+    }
+
+    pub fn metadata(&self, track: &Track) -> Result<()> {
+        let Some(controls) = &self.controls else {
+            return Ok(());
+        };
+        let display = controls.DisplayUpdater()?;
+        display.ClearAll()?;
+        display.SetType(MediaPlaybackType::Music)?;
+        let music = display.MusicProperties()?;
+        music.SetTitle(&track.title.as_str().into())?;
+        music.SetArtist(&track.artist.as_str().into())?;
+        if let Some(album) = track.album.as_ref().and_then(|a| a.title.as_deref()) {
+            music.SetAlbumTitle(&album.into())?;
+        }
+        display.Update()
+    }
+
+    pub fn cover(&self, reference: &RandomAccessStreamReference) -> Result<()> {
+        let Some(controls) = &self.controls else {
+            return Ok(());
+        };
+        let display = controls.DisplayUpdater()?;
+        display.SetThumbnail(reference)?;
+        display.Update()
+    }
+
+    pub fn status(&self, status: MediaPlaybackStatus, next: bool, shuffle: bool) {
+        if let Some(c) = &self.controls {
+            let _ = c.SetIsNextEnabled(next);
+            let _ = c.SetShuffleEnabled(shuffle);
+            let _ = c.SetPlaybackStatus(status);
+        }
+    }
+
+    pub fn timeline(&self, position: f64, duration: f64) -> Result<()> {
+        let Some(controls) = &self.controls else {
+            return Ok(());
+        };
+        let line = Timeline::new()?;
+        line.SetStartTime(time(0.))?;
+        line.SetMinSeekTime(time(0.))?;
+        line.SetMaxSeekTime(time(duration))?;
+        line.SetEndTime(time(duration))?;
+        line.SetPosition(time(position.min(duration)))?;
+        controls.UpdateTimelineProperties(&line)
+    }
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        self.reset();
+        if let Some(controls) = &self.controls {
+            let _ = controls.SetPlaybackStatus(MediaPlaybackStatus::Closed);
+            let _ = controls.SetIsEnabled(false);
+        }
+        let _ = self.player.Close();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{fs, time::Duration};
+
+    #[test]
+    #[ignore = "Requires a Windows desktop with Media Foundation and an audio endpoint"]
+    fn windows_opens_seeks_and_finishes_silent_pcm() -> Result<()> {
+        let path = std::env::temp_dir().join(format!("musicx-{:016x}.wav", fastrand::u64(..)));
+        // Two seconds of 8 kHz mono PCM, with both the samples and the player muted.
+        let mut bytes = b"RIFF".to_vec();
+        bytes.extend(32036u32.to_le_bytes());
+        bytes.extend(b"WAVEfmt \x10\0\0\0\x01\0\x01\0");
+        bytes.extend(8000u32.to_le_bytes());
+        bytes.extend(16000u32.to_le_bytes());
+        bytes.extend(b"\x02\0\x10\0data");
+        bytes.extend(32000u32.to_le_bytes());
+        bytes.resize(32044, 0);
+        fs::write(&path, bytes).unwrap();
+        let result = exercise_file(&path);
+        let _ = fs::remove_file(path);
+        result
+    }
+
+    fn exercise_file(path: &Path) -> Result<()> {
+        let (tx, rx) = async_channel::unbounded();
+        let mut engine = Engine::new(tx, 0.)?;
+        let event = || {
+            smol::block_on(smol::future::or(async { rx.recv().await.ok() }, async {
+                smol::Timer::after(Duration::from_secs(8)).await;
+                None
+            }))
+        };
+        let track: Track =
+            serde_json::from_str(r#"{"title":"Silent PCM test","artist":"MusicX+"}"#).unwrap();
+        engine.metadata(&track)?;
+        engine.status(MediaPlaybackStatus::Changing, true, true);
+        let controls = engine.controls.as_ref().expect("SMTC was not initialized");
+        assert!(controls.IsEnabled()? && controls.IsNextEnabled()? && controls.ShuffleEnabled()?);
+        let title = controls.DisplayUpdater()?.MusicProperties()?.Title()?;
+        assert_eq!(title.to_string_lossy(), track.title);
+        let src = smol::block_on(source(&Location::File(path.to_path_buf())))?;
+        engine.open(&src, 1)?;
+        assert_eq!(event(), Some(Event::Opened(1)));
+        assert!((engine.duration().unwrap() - 2.).abs() < 0.1);
+        engine.play()?;
+        engine.pause()?;
+        assert!(engine.seek(1.));
+        engine.timeline(1., 2.)?;
+        engine.play()?;
+        assert_eq!(event(), Some(Event::Ended(1)));
+        Ok(())
+    }
+}

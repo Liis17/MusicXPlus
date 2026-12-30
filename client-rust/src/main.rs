@@ -1,44 +1,77 @@
 #![windows_subsystem = "windows"]
 
+mod audio;
+mod auth;
+mod cache;
+mod covers;
+mod credentials;
+mod desktop;
 mod i18n;
 mod library;
+mod media_cache;
+mod otp;
+mod player;
 mod qr;
+mod queue;
+mod renewal;
 mod scramble;
+mod scroll;
+mod search;
 mod tray;
 
+use credentials::{LoginSession, Recovery};
 use i18n::Language;
 
-gpui::actions!(musicx, [Quit, Paste, SignIn]);
+gpui::actions!(musicx, [Quit, Submit]);
 
 use gpui::{
     App, Bounds, Context, FontWeight, TitlebarOptions, Window, WindowAppearance,
     WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowOptions, div, prelude::*,
     px, rgb, rgba, size, svg,
 };
-use std::time::Instant;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 use windows::{
     Foundation::TypedEventHandler,
     UI::ViewManagement::{UIColorType, UISettings},
 };
 
 struct Login {
+    desktop: desktop::Desktop,
+    pages: Option<gpui::Task<()>>,
     language: Language,
     scramble: Option<scramble::Scramble>,
     theme_changed: Option<Instant>,
     colors: Option<UISettings>,
     state: State,
-    token: Option<std::sync::Arc<library::Token>>,
+    session: LoginSession,
     task: Option<gpui::Task<()>>,
     focus: gpui::FocusHandle,
 }
 
 enum State {
-    Ready,
-    BadPaste(library::PasteError),
-    Failed(library::Error),
-    Qr(qr::Status),
+    LoadingQr(Instant),
+    Qr {
+        image: Arc<gpui::RenderImage>,
+    },
+    Expired,
+    Cancelled,
+    QrError,
+    QrNotConfigured,
+    Otp {
+        auth: Arc<auth::Auth>,
+        qr: auth::Qr,
+        image: Arc<gpui::RenderImage>,
+        expires: Instant,
+        code: otp::Code,
+        error: bool,
+        submitting: bool,
+    },
     Preparing(Instant),
     SignedIn(library::Library),
+    Failed(library::Error),
+    SessionReadError,
+    SessionClearError,
 }
 
 fn system_colors(cx: &mut Context<Login>) -> Option<UISettings> {
@@ -67,8 +100,31 @@ fn system_colors(cx: &mut Context<Login>) -> Option<UISettings> {
     Some(settings)
 }
 
-fn titlebar(maximized: bool, dark: bool) -> impl IntoElement {
+const DESKTOP_TITLE_HEIGHT: f32 = 44.;
+
+fn titlebar(
+    window: &Window,
+    dark: bool,
+    menu: Option<gpui::Div>,
+    search: Option<gpui::AnyElement>,
+) -> gpui::Div {
     use WindowControlArea::{Close, Drag, Max, Min};
+    let max = window.is_maximized();
+    let width = window.viewport_size().width;
+    let leading = if menu.is_some() { px(64.) } else { px(0.) };
+    let field = px(360.).min(width - leading - px(146.));
+    // Keep the search outside the draggable hitboxes and clear of all three caption buttons.
+    let left = ((width - field) * 0.5).min(width - field - px(146.));
+    let drag = || div().h_full().window_control_area(Drag);
+    let brand = menu.is_some() && width >= px(660.);
+    let start = drag().flex().items_center().when(brand, |d| {
+        d.child(
+            div()
+                .text_size(px(18.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .child("MusicX+"),
+        )
+    });
     let control = |area, glyph: &'static str| {
         div()
             .w(px(46.))
@@ -93,99 +149,450 @@ fn titlebar(maximized: bool, dark: bool) -> impl IntoElement {
         .top_0()
         .left_0()
         .w_full()
-        .h(px(32.))
+        .h(px(DESKTOP_TITLE_HEIGHT))
         .flex()
-        .child(div().flex_1().h_full().window_control_area(Drag))
+        .items_center()
+        .when_some(menu, |bar, menu| bar.child(menu))
+        .child(if search.is_some() {
+            start.w(left - leading)
+        } else {
+            start.flex_1()
+        })
+        .when_some(search, |bar, search| {
+            bar.child(div().w(field).child(search))
+                .child(drag().flex_1())
+        })
         .child(control(Min, "\u{e921}"))
-        .child(control(
-            Max,
-            if maximized { "\u{e923}" } else { "\u{e922}" },
-        ))
+        .child(control(Max, if max { "\u{e923}" } else { "\u{e922}" }))
         .child(control(Close, "\u{e8bb}"))
 }
 
 impl Login {
-    fn paste(&mut self, cx: &mut Context<Self>) {
-        let qr = match self.state {
-            State::Qr(qr::Status::Checking) | State::Preparing(_) | State::SignedIn(_) => return,
-            State::Qr(_) => true,
-            _ => false,
-        };
-        if qr {
-            self.state = State::Qr(qr::Status::Checking);
-        } else {
-            self.token = None;
-            self.state = State::Ready;
+    fn save_session(&mut self) {
+        if let LoginSession::Active(session) = &self.session {
+            self.desktop.session_save_error = credentials::save(session).is_err();
         }
-        let clipboard = cx.read_from_clipboard_async();
+    }
+
+    fn remember(&mut self, session: &auth::Session) {
+        if matches!(self.session, LoginSession::Pending(_)) {
+            self.session = LoginSession::Pending(session.clone());
+            return;
+        }
+        self.session = LoginSession::Active(session.clone());
+        self.save_session();
+    }
+
+    fn restore(&mut self, cx: &mut Context<Self>) {
         self.task = Some(cx.spawn(async move |view, cx| {
-            let item = clipboard.await.ok().flatten();
-            if qr {
-                let status = smol::unblock(move || qr::check(item)).await;
-                let _ = view.update(cx, |this, cx| {
-                    this.state = State::Qr(status);
+            let saved = smol::unblock(credentials::load).await;
+            let _ = view.update(cx, |this, cx| match saved {
+                Ok(Some(session)) => {
+                    this.session = LoginSession::restored(session);
+                    this.prepare(library::Refresh::Incremental, cx);
+                }
+                Ok(None) => this.start_qr(false, cx),
+                Err(_) => {
+                    this.state = State::SessionReadError;
                     cx.notify();
-                });
-            } else {
-                let token = item
-                    .and_then(|item| {
-                        item.into_entries().find_map(|entry| match entry {
-                            gpui::ClipboardEntry::String(value) => {
-                                Some(library::Token::parse(value.text()))
-                            }
-                            _ => None,
-                        })
-                    })
-                    .unwrap_or(Err(library::PasteError::Invalid));
-                let _ = view.update(cx, |this, cx| {
-                    match token {
-                        Ok(token) => this.token = Some(std::sync::Arc::new(token)),
-                        Err(error) => this.state = State::BadPaste(error),
+                }
+            });
+        }));
+        cx.notify();
+    }
+
+    fn save_library(lib: &library::Library, cx: &mut Context<Self>) {
+        let Ok(tracks) = &lib.tracks else { return };
+        if lib.next.is_some() || lib.page_error.is_some() {
+            return;
+        }
+        let (user_id, total, tracks) = (lib.user_id, lib.total, tracks.clone());
+        cx.spawn(async move |_, _| {
+            smol::unblock(move || cache::save(user_id, total, &tracks)).await;
+        })
+        .detach();
+    }
+
+    fn signed_in(&mut self, library: library::Library, cx: &mut Context<Self>) {
+        Self::save_library(&library, cx);
+        self.desktop.covers.clear(cx);
+        self.desktop.open(library.user_id);
+        self.state = State::SignedIn(library);
+        self.load_pages(cx);
+    }
+
+    fn load_pages(&mut self, cx: &mut Context<Self>) {
+        let State::SignedIn(lib) = &mut self.state else {
+            return;
+        };
+        if lib.next.is_none() {
+            return;
+        }
+        lib.page_error = None;
+        self.pages = Some(cx.spawn(async move |view, cx| {
+            loop {
+                smol::Timer::after(Duration::from_millis(450)).await;
+                let Ok(Some((session, fetch))) = view.update(cx, |this, _| {
+                    let State::SignedIn(lib) = &this.state else {
+                        return None;
+                    };
+                    Some((
+                        this.session.current()?.clone(),
+                        lib.next_request(this.language.code())?,
+                    ))
+                }) else {
+                    break;
+                };
+                let result = renewal::execute(session, fetch, |updated| {
+                    view.update(cx, |this, _| this.remember(updated))
+                        .map_err(|_| library::Error::Unavailable)
+                })
+                .await;
+                let Ok(true) = view.update(cx, |this, cx| {
+                    let State::SignedIn(lib) = &mut this.state else {
+                        return false;
+                    };
+                    lib.append_page(result);
+                    let resume = lib.tracks.as_ref().is_ok_and(|tracks| {
+                        this.desktop
+                            .player
+                            .extend_queue(&library::TrackSource::Library, tracks)
+                    });
+                    Self::save_library(lib, cx);
+                    let more = lib.page_error.is_none() && lib.next.is_some();
+                    if resume {
+                        this.play_current(player::PlayFrom::Next, cx);
                     }
                     cx.notify();
-                });
+                    more
+                }) else {
+                    break;
+                };
             }
         }));
         cx.notify();
     }
 
-    fn sign_in(&mut self, cx: &mut Context<Self>) {
-        let Some(token) = self.token.clone() else {
+    fn prepare(&mut self, refresh: library::Refresh, cx: &mut Context<Self>) {
+        self.pages = None;
+        self.desktop.player.queue.detach();
+        let Some(session) = self.session.current().cloned() else {
+            self.start_qr(false, cx);
             return;
         };
-        if matches!(self.state, State::Preparing(_)) {
-            return;
-        }
+        let lang = self.language.code();
+        let restoring = matches!(self.session, LoginSession::Restored { .. });
         self.state = State::Preparing(Instant::now());
         self.task = Some(cx.spawn(async move |view, cx| {
-            let result = smol::unblock(move || library::prepare(&token)).await;
-            let _ = view.update(cx, |this, cx| {
-                this.state = match result {
-                    Ok(library) => State::SignedIn(library),
-                    Err(error) => {
-                        if !matches!(error, library::Error::Unavailable | library::Error::Timeout) {
-                            this.token = None;
+            let result = renewal::execute(
+                session,
+                move |current| library::verify_profile(current, lang),
+                |updated| {
+                    view.update(cx, |this, _| this.remember(updated))
+                        .map_err(|_| library::Error::Unavailable)
+                },
+            )
+            .await;
+            let profile = match result {
+                Ok(profile) => profile,
+                Err(error) => {
+                    let saved = if restoring && error.rejects_session() {
+                        smol::unblock(credentials::load).await.ok().flatten()
+                    } else {
+                        None
+                    };
+                    let _ = view.update(cx, |this, cx| match this.session.recover(error, saved) {
+                        Recovery::CheckNewer => this.prepare(refresh, cx),
+                        Recovery::RequestQr => {
+                            this.desktop.reset();
+                            this.start_qr(false, cx);
                         }
-                        State::Failed(error)
-                    }
-                };
+                        Recovery::ShowError => {
+                            this.desktop.reset();
+                            this.state = State::Failed(error);
+                            cx.notify();
+                        }
+                    });
+                    return;
+                }
+            };
+            // Persist immediately after verifying the account. A slow or
+            // rejected music request must not delay or undo the login.
+            let Ok(Some(current)) = view.update(cx, |this, _| {
+                if this.session.confirm(profile.user_id()) || this.desktop.session_save_error {
+                    this.save_session();
+                }
+                this.session.current().cloned()
+            }) else {
+                return;
+            };
+            let library = smol::unblock(move || profile.load(&current, lang, refresh)).await;
+            let _ = view.update(cx, |this, cx| {
+                this.signed_in(library, cx);
                 cx.notify();
             });
         }));
         cx.notify();
     }
 
-    fn reset(&mut self, cx: &mut Context<Self>) {
+    fn start_qr(&mut self, force_regenerate: bool, cx: &mut Context<Self>) {
         self.task = None;
-        self.token = None;
-        self.state = State::Ready;
+        self.state = State::LoadingQr(Instant::now());
+        self.task = Some(cx.spawn(async move |view, cx| {
+            let started = smol::unblock(move || {
+                let auth = Arc::new(auth::Auth::new()?);
+                let qr = auth.start_qr(force_regenerate)?;
+                Ok::<_, auth::Error>((auth, qr))
+            })
+            .await;
+            let (auth, qr) = match started {
+                Ok(started) => started,
+                Err(error) => {
+                    let _ = view.update(cx, |this, cx| {
+                        this.state = if error == auth::Error::NotConfigured {
+                            State::QrNotConfigured
+                        } else {
+                            State::QrError
+                        };
+                        cx.notify();
+                    });
+                    return;
+                }
+            };
+            let Some(image) = qr::image(&qr.url) else {
+                let _ = view.update(cx, |this, cx| {
+                    this.state = State::QrError;
+                    cx.notify();
+                });
+                return;
+            };
+            let expires = Instant::now() + Duration::from_secs(qr.expires_in.max(30));
+            let _ = view.update(cx, |this, cx| {
+                this.start_poll(auth, qr, image, expires, cx);
+            });
+        }));
         cx.notify();
+    }
+
+    fn start_poll(
+        &mut self,
+        auth: Arc<auth::Auth>,
+        qr: auth::Qr,
+        image: Arc<gpui::RenderImage>,
+        expires: Instant,
+        cx: &mut Context<Self>,
+    ) {
+        self.task = None;
+        self.state = State::Qr {
+            image: image.clone(),
+        };
+        self.task = Some(cx.spawn(async move |view, cx| {
+            let mut failures = 0;
+            loop {
+                smol::unblock(|| std::thread::sleep(Duration::from_secs(2))).await;
+                let poll_auth = auth.clone();
+                let poll_qr = qr.clone();
+                let poll = smol::unblock(move || poll_auth.poll(&poll_qr)).await;
+                match poll {
+                    Ok(auth::Poll::Waiting) => {
+                        failures = 0;
+                        if Instant::now() >= expires {
+                            let _ = view.update(cx, |this, cx| {
+                                this.state = State::Expired;
+                                cx.notify();
+                            });
+                            break;
+                        }
+                    }
+                    Ok(auth::Poll::Scanned) => {
+                        let state_auth = auth.clone();
+                        let state_qr = qr.clone();
+                        let state_image = image.clone();
+                        let _ = view.update(cx, |this, cx| {
+                            this.state = State::Otp {
+                                auth: state_auth,
+                                qr: state_qr,
+                                image: state_image,
+                                expires,
+                                code: otp::Code::default(),
+                                error: false,
+                                submitting: false,
+                            };
+                            cx.notify();
+                        });
+                        break;
+                    }
+                    Ok(auth::Poll::Expired) => {
+                        let _ = view.update(cx, |this, cx| {
+                            this.state = State::Expired;
+                            cx.notify();
+                        });
+                        break;
+                    }
+                    Ok(auth::Poll::Confirmed(session)) => {
+                        let _ = view.update(cx, |this, cx| {
+                            this.session = LoginSession::Pending(session);
+                            this.prepare(library::Refresh::Incremental, cx);
+                        });
+                        break;
+                    }
+                    Err(_) => {
+                        failures += 1;
+                        if failures >= 3 || Instant::now() >= expires {
+                            let _ = view.update(cx, |this, cx| {
+                                this.state = State::QrError;
+                                cx.notify();
+                            });
+                            break;
+                        }
+                    }
+                }
+            }
+        }));
+        cx.notify();
+    }
+
+    fn submit_code(&mut self, cx: &mut Context<Self>) {
+        if self.desktop.restriction_open() {
+            self.desktop.dismiss_restriction(cx);
+            return;
+        }
+        let (auth, qr, image, expires, code) = match &mut self.state {
+            State::Otp {
+                auth,
+                qr,
+                image,
+                expires,
+                code,
+                error,
+                submitting,
+            } => {
+                if *submitting {
+                    return;
+                }
+                let Some(value) = code.value() else { return };
+                *submitting = true;
+                *error = false;
+                (auth.clone(), qr.clone(), image.clone(), *expires, value)
+            }
+            _ => return,
+        };
+        let validate_auth = auth.clone();
+        let validate_qr = qr.clone();
+        self.task = Some(cx.spawn(async move |view, cx| {
+            let accepted = smol::unblock(move || validate_auth.validate(&validate_qr, &code)).await;
+            match accepted {
+                Ok(true) => {
+                    let _ = view.update(cx, |this, cx| {
+                        this.start_poll(auth, qr, image, expires, cx);
+                    });
+                }
+                _ => {
+                    let _ = view.update(cx, |this, cx| {
+                        if let State::Otp {
+                            code,
+                            error,
+                            submitting,
+                            ..
+                        } = &mut this.state
+                        {
+                            *code = otp::Code::default();
+                            *error = true;
+                            *submitting = false;
+                        }
+                        cx.notify();
+                    });
+                }
+            }
+        }));
+        cx.notify();
+    }
+
+    fn cancel(&mut self, cx: &mut Context<Self>) {
+        self.task = None;
+        self.state = State::Cancelled;
+        cx.notify();
+    }
+
+    fn logout(&mut self, cx: &mut Context<Self>) {
+        self.task = None;
+        self.session = LoginSession::Empty;
+        self.pages = None;
+        self.desktop.covers.clear(cx);
+        self.desktop.reset();
+        self.desktop.session_save_error = false;
+        if credentials::clear().is_err() {
+            self.state = State::SessionClearError;
+            cx.notify();
+            return;
+        }
+        self.start_qr(false, cx);
+    }
+
+    fn key(&mut self, event: &gpui::KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.state, State::SignedIn(_)) {
+            let key = event.keystroke.key.as_str();
+            if self.desktop.restriction_open() {
+                if key == "escape" && !event.is_held {
+                    self.desktop.dismiss_restriction(cx);
+                }
+                return;
+            }
+            if key == "f11" || (key == "escape" && window.is_fullscreen()) {
+                if !event.is_held {
+                    self.desktop.toggle_fullscreen(window, cx);
+                }
+                return;
+            }
+            if key == "space"
+                && event.keystroke.modifiers == Default::default()
+                && !self.desktop.editing_search()
+            {
+                if !event.is_held {
+                    self.control(audio::Action::Toggle, cx);
+                }
+                return;
+            }
+            if window.is_fullscreen() {
+                let player = &self.desktop.player;
+                let command = match key {
+                    "left" => audio::Action::Seek(player.position - 5.),
+                    "right" => audio::Action::Seek(player.position + 5.),
+                    "up" => audio::Action::Volume(player.volume + 0.05),
+                    "down" => audio::Action::Volume(player.volume - 0.05),
+                    _ => return,
+                };
+                self.control(command, cx);
+            } else {
+                self.desktop.key(event, cx);
+            }
+            return;
+        }
+        let State::Otp {
+            code,
+            error,
+            submitting,
+            ..
+        } = &mut self.state
+        else {
+            return;
+        };
+        let key = &event.keystroke;
+        if *submitting || key.modifiers.control || key.modifiers.alt {
+            return;
+        }
+        if code.edit(&key.key, key.key_char.as_deref()) {
+            if key.key_char.is_some() {
+                *error = false;
+            }
+            cx.notify();
+        }
     }
 
     fn content(
         &self,
         dark: bool,
-        maximized: bool,
+        window: &Window,
         frame: Option<scramble::Frame>,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
@@ -239,31 +646,92 @@ impl Login {
 
         use library::Error;
         let message = match &self.state {
-            State::Ready => text.intro,
-            State::BadPaste(library::PasteError::Invalid) => text.bad_paste,
-            State::BadPaste(library::PasteError::TooShort) => text.short_token,
+            State::LoadingQr(_) => text.qr_loading,
+            State::Qr { .. } => match self.session {
+                LoginSession::Rejected(Error::ExpiredToken) => text.qr_session_expired,
+                LoginSession::Rejected(_) => text.qr_session_rejected,
+                _ => text.qr_hint,
+            },
+            State::Expired => text.qr_expired,
+            State::Cancelled => text.qr_cancelled,
+            State::QrError => text.qr_error,
+            State::QrNotConfigured => text.qr_not_configured,
+            State::Otp { error: true, .. } => text.code_error,
+            State::Otp { .. } => text.code_hint,
+            State::SessionReadError => text.session_read_error,
+            State::SessionClearError => text.session_clear_error,
             State::Failed(Error::InvalidToken) => text.invalid,
-            State::Failed(Error::Restricted | Error::Unsupported) => text.denied,
-            State::Failed(Error::Unavailable) => text.network,
+            State::Failed(Error::ExpiredToken) => text.session_expired,
+            State::Failed(Error::Vk(3 | 7 | 15 | 201) | Error::Http(403)) => text.denied,
+            State::Failed(Error::Vk(8)) => text.bad_request,
+            State::Failed(Error::InvalidResponse) => text.bad_response,
+            State::Failed(Error::Unavailable | Error::Vk(_) | Error::Http(_)) => text.network,
             State::Failed(Error::Timeout) => text.timeout,
             State::Preparing(_) => text.media,
-            State::Qr(status) => match status {
-                qr::Status::Ready => text.qr_hint,
-                qr::Status::Checking => text.qr_checking,
-                qr::Status::NoImage => text.qr_no_image,
-                qr::Status::Invalid => text.qr_invalid,
-                qr::Status::NotFound => text.qr_missing,
-                qr::Status::Found => text.qr_result,
-            },
             State::SignedIn(library) => match &library.tracks {
                 Ok(tracks) if tracks.is_empty() => text.empty,
                 Ok(_) => text.tracks,
-                Err(Error::InvalidToken) => text.invalid,
-                Err(Error::Unsupported) => text.unsupported,
-                Err(Error::Restricted) => text.restricted,
+                Err(Error::ExpiredToken | Error::InvalidToken) => text.music_denied,
+                Err(Error::Vk(3)) => text.unsupported,
+                Err(Error::Vk(7 | 15 | 201) | Error::Http(403)) => text.restricted,
+                Err(Error::Vk(8)) => text.bad_request,
+                Err(Error::InvalidResponse) => text.bad_response,
                 Err(Error::Timeout) => text.timeout,
-                Err(Error::Unavailable) => text.unavailable,
+                Err(Error::Unavailable | Error::Vk(_) | Error::Http(_)) => text.unavailable,
             },
+        };
+        let (method, error, total) = match &self.state {
+            State::Failed(error) => ("users.get", Some(error), None),
+            State::SignedIn(library) => ("audio.get", library.tracks.as_ref().err(), library.total),
+            _ => ("", None, None),
+        };
+        let detail = match error {
+            Some(Error::Vk(code)) => Some(format!("{method} · VK {code}")),
+            Some(Error::Http(status)) => Some(format!("{method} · HTTP {status}")),
+            _ => None,
+        };
+        if let State::SignedIn(library) = &self.state {
+            let theme = desktop::Theme::new(dark, accent, frame, window.viewport_size().width);
+            let desktop = if window.is_fullscreen() {
+                self.desktop.full_player(
+                    library,
+                    theme,
+                    text,
+                    window.viewport_size().height / px(1.),
+                    cx,
+                )
+            } else {
+                self.desktop
+                    .render(library, theme, self.language, message, detail, cx)
+                    .child(titlebar(
+                        window,
+                        dark,
+                        Some(self.desktop.title_menu(theme, cx)),
+                        self.desktop.title_search(theme, text, cx),
+                    ))
+            };
+            return desktop.children(self.desktop.restriction_dialog(theme, text, cx));
+        }
+        let progress = |started: Instant| {
+            let phase = (started.elapsed().as_secs_f32() / 1.4).fract();
+            let left = 388. * phase * phase * (3. - 2. * phase) - 88.;
+            div()
+                .relative()
+                .mt(px(24.))
+                .w(px(300.))
+                .h(px(4.))
+                .rounded_full()
+                .overflow_hidden()
+                .bg(secondary.opacity(0.18))
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(left))
+                        .w(px(88.))
+                        .h_full()
+                        .rounded_full()
+                        .bg(accent),
+                )
         };
         let card = div()
             .w(px(368.))
@@ -276,31 +744,12 @@ impl Login {
             .border_1()
             .border_color(rgba(0x00000015))
             .bg(surface)
-            .child(match &self.state {
-                State::SignedIn(library) => match &library.avatar {
-                    Some(photo) => gpui::img(photo.clone())
-                        .size(px(80.))
-                        .rounded_full()
-                        .into_any_element(),
-                    None => div()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .size(px(80.))
-                        .rounded_full()
-                        .bg(surface)
-                        .font_family("Segoe Fluent Icons")
-                        .text_size(px(32.))
-                        .text_color(accent)
-                        .child("\u{e77b}")
-                        .into_any_element(),
-                },
-                _ => svg()
+            .child(
+                svg()
                     .data(include_bytes!("vk.svg"))
                     .size(px(64.))
-                    .text_color(rgb(0x0077ff))
-                    .into_any_element(),
-            })
+                    .text_color(rgb(0x0077ff)),
+            )
             .child(
                 div()
                     .mt(px(20.))
@@ -309,14 +758,8 @@ impl Login {
                     .line_height(px(30.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(match &self.state {
-                        State::Preparing(_) => animated(text.preparing),
-                        State::Qr(qr::Status::Found) => animated(text.qr_found),
-                        State::Qr(_) => animated(text.qr_check),
-                        State::SignedIn(library) => div()
-                            .max_w(px(300.))
-                            .truncate()
-                            .child(library.name.clone())
-                            .into_any_element(),
+                        State::Preparing(_) | State::LoadingQr(_) => animated(text.preparing),
+                        State::Otp { .. } => animated(text.code_title),
                         _ => animated(text.title),
                     }),
             )
@@ -325,179 +768,115 @@ impl Login {
                     .mt(px(8.))
                     .text_center()
                     .text_color(secondary)
-                    .child(animated(message)),
+                    .when(total.is_none_or(|n| n == 0) || error.is_some(), |s| {
+                        s.child(animated(message))
+                    })
+                    .when_some(detail, |s, detail| s.child(div().child(detail))),
             );
         let card = match &self.state {
-            State::Qr(status) => card
+            State::LoadingQr(started) | State::Preparing(started) => card.child(progress(*started)),
+            State::Qr { image, .. } => card
                 .child(
                     div()
-                        .id("paste-screenshot")
-                        .mt(px(20.))
-                        .w_full()
-                        .h(px(96.))
-                        .flex()
-                        .flex_col()
-                        .items_center()
-                        .justify_center()
-                        .gap(px(6.))
-                        .rounded(px(6.))
-                        .bg(surface)
-                        .child(
-                            div()
-                                .font_family("Segoe Fluent Icons")
-                                .text_size(px(24.))
-                                .text_color(accent)
-                                .child("\u{e77f}"),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .gap(px(10.))
-                                .child(animated(text.qr_paste))
-                                .child(div().text_color(secondary).child("Ctrl+V")),
-                        )
-                        .when(*status != qr::Status::Checking, |s| {
-                            s.cursor_pointer()
-                                .hover(|s| s.bg(accent.opacity(0.12)))
-                                .on_click(cx.listener(|this, _, _, cx| this.paste(cx)))
+                        .mt(px(18.))
+                        .p(px(8.))
+                        .rounded(px(8.))
+                        .bg(rgb(0xffffff))
+                        .child(gpui::img(image.clone()).size(px(220.))),
+                )
+                .child(
+                    div()
+                        .mt(px(12.))
+                        .text_color(secondary)
+                        .child(animated(text.qr_waiting)),
+                )
+                .child(
+                    button(text.qr_refresh, true)
+                        .id("qr-refresh")
+                        .mt(px(14.))
+                        .on_click(cx.listener(|this, _, _, cx| this.start_qr(true, cx))),
+                )
+                .child(
+                    button(text.cancel, false)
+                        .id("qr-cancel")
+                        .mt(px(8.))
+                        .on_click(cx.listener(|this, _, _, cx| this.cancel(cx))),
+                ),
+            State::QrNotConfigured => card,
+            State::Expired | State::Cancelled | State::QrError => card.child(
+                button(text.qr_refresh, true)
+                    .id("qr-retry")
+                    .mt(px(20.))
+                    .on_click(cx.listener(|this, _, _, cx| this.start_qr(true, cx))),
+            ),
+            State::Otp {
+                code,
+                error,
+                submitting,
+                ..
+            } => {
+                let ready = code.complete() && !*submitting;
+                card.child(code.fields(
+                    self.focus.is_focused(window) && window.is_window_active(),
+                    *submitting,
+                    *error,
+                    dark,
+                    accent,
+                    cx,
+                ))
+                .child(
+                    button(text.code_submit, true)
+                        .id("code-submit")
+                        .mt(px(14.))
+                        .when(!ready, |s| s.opacity(0.45).cursor_default())
+                        .when(ready, |s| {
+                            s.on_click(cx.listener(|this, _, _, cx| this.submit_code(cx)))
                         }),
                 )
                 .child(
-                    button(text.back, false)
-                        .id("qr-back")
-                        .mt(px(10.))
-                        .on_click(cx.listener(|this, _, _, cx| this.reset(cx))),
-                ),
-            State::Preparing(started) => {
-                let phase = (started.elapsed().as_secs_f32() / 1.4).fract();
-                let left = 388. * phase * phase * (3. - 2. * phase) - 88.;
-                card.child(
-                    div()
-                        .relative()
-                        .mt(px(24.))
-                        .w(px(300.))
-                        .h(px(4.))
-                        .rounded_full()
-                        .overflow_hidden()
-                        .bg(secondary.opacity(0.18))
-                        .child(
-                            div()
-                                .absolute()
-                                .left(px(left))
-                                .w(px(88.))
-                                .h_full()
-                                .rounded_full()
-                                .bg(accent),
-                        ),
+                    button(text.cancel, false)
+                        .id("code-cancel")
+                        .mt(px(8.))
+                        .on_click(cx.listener(|this, _, _, cx| this.cancel(cx))),
                 )
             }
-            State::SignedIn(library) => card
-                .when_some(
-                    library
-                        .tracks
-                        .as_ref()
-                        .ok()
-                        .filter(|tracks| !tracks.is_empty()),
-                    |card, tracks| {
-                        let tracks = tracks.clone();
-                        card.child(
-                            gpui::uniform_list("tracks", tracks.len(), move |range, _, _| {
-                                range
-                                    .map(|index| {
-                                        let track = &tracks[index];
-                                        div()
-                                            .h(px(48.))
-                                            .px(px(10.))
-                                            .flex()
-                                            .flex_col()
-                                            .justify_center()
-                                            .child(div().truncate().child(track.title.clone()))
-                                            .child(
-                                                div()
-                                                    .truncate()
-                                                    .text_color(secondary)
-                                                    .text_size(px(12.))
-                                                    .child(track.artist.clone()),
-                                            )
-                                    })
-                                    .collect()
-                            })
-                            .w_full()
-                            .mt(px(12.))
-                            .h(px(144.))
-                            .rounded(px(6.))
-                            .bg(surface),
-                        )
-                    },
-                )
+            State::SignedIn(_) => unreachable!(),
+            State::SessionClearError => card.child(
+                button(text.retry, true)
+                    .id("retry-clear")
+                    .mt(px(20.))
+                    .on_click(cx.listener(|this, _, _, cx| this.logout(cx))),
+            ),
+            State::SessionReadError | State::Failed(_) => card
+                .when(self.desktop.session_save_error, |card| {
+                    card.child(
+                        div()
+                            .mt(px(8.))
+                            .text_center()
+                            .child(animated(text.session_save_error)),
+                    )
+                })
+                .when(matches!(self.state, State::SessionReadError), |card| {
+                    card.child(
+                        button(text.retry, true)
+                            .id("retry-storage")
+                            .mt(px(20.))
+                            .on_click(cx.listener(|this, _, _, cx| this.restore(cx))),
+                    )
+                })
+                .when(self.session.current().is_some(), |card| {
+                    card.child(button(text.retry, true).id("retry").mt(px(20.)).on_click(
+                        cx.listener(|this, _, _, cx| this.prepare(library::Refresh::Full, cx)),
+                    ))
+                })
                 .child(
-                    button(text.refresh, true)
-                        .id("refresh")
-                        .mt(px(14.))
-                        .on_click(cx.listener(|this, _, _, cx| this.sign_in(cx))),
-                )
-                .child(
-                    button(text.logout, false)
-                        .id("logout")
-                        .mt(px(8.))
-                        .on_click(cx.listener(|this, _, _, cx| this.reset(cx))),
-                ),
-            _ => card
-                .child(
-                    div()
-                        .mt(px(20.))
-                        .flex()
-                        .items_center()
-                        .gap(px(10.))
-                        .w_full()
-                        .child(
-                            div()
-                                .id("paste-token")
-                                .flex_1()
-                                .flex()
-                                .h(px(40.))
-                                .items_center()
-                                .justify_between()
-                                .px(px(12.))
-                                .rounded(px(5.))
-                                .bg(surface)
-                                .border_b_2()
-                                .border_color(accent)
-                                .cursor_pointer()
-                                .hover(|s| s.bg(accent.opacity(0.12)))
-                                .child(if self.token.is_some() {
-                                    div().child("••••••••••••").into_any_element()
-                                } else {
-                                    animated(text.paste)
-                                })
-                                .child(div().text_color(secondary).child("Ctrl+V"))
-                                .on_click(cx.listener(|this, _, _, cx| this.paste(cx))),
-                        )
-                        .when(self.token.is_some(), |row| {
-                            row.child(
-                                link(text.clear)
-                                    .id("clear")
-                                    .on_click(cx.listener(|this, _, _, cx| this.reset(cx))),
-                            )
-                        }),
-                )
-                .child(
-                    button(text.login, true)
-                        .id("login")
-                        .mt(px(14.))
-                        .when(self.token.is_none(), |s| s.opacity(0.45).cursor_default())
-                        .when(self.token.is_some(), |s| {
-                            s.on_click(cx.listener(|this, _, _, cx| this.sign_in(cx)))
-                        }),
-                )
-                .child(
-                    link(text.qr_check)
-                        .id("qr-check")
-                        .mt(px(16.))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.reset(cx);
-                            this.state = State::Qr(qr::Status::Ready);
-                        })),
+                    button(
+                        text.qr_login,
+                        matches!(self.session, LoginSession::Rejected(_)),
+                    )
+                    .id("qr-login")
+                    .mt(px(10.))
+                    .on_click(cx.listener(|this, _, _, cx| this.start_qr(false, cx))),
                 ),
         };
         div()
@@ -510,7 +889,7 @@ impl Login {
             .text_size(px(14.))
             .line_height(px(20.))
             .text_color(rgb(if dark { 0xffffff } else { 0x191919 }))
-            .child(titlebar(maximized, dark))
+            .child(titlebar(window, dark, None, None).h(px(32.)))
             .child(card)
             .child(
                 div()
@@ -529,9 +908,7 @@ impl Login {
                     )
                     .child(link(text.switch_to).id("language").on_click(cx.listener(
                         |this, _, _, cx| {
-                            this.language = this.language.other();
-                            let _ = this.language.save();
-                            this.scramble = Some(scramble::Scramble::new());
+                            this.switch_language();
                             cx.notify();
                         },
                     ))),
@@ -557,23 +934,21 @@ impl Render for Login {
             window.appearance(),
             WindowAppearance::Dark | WindowAppearance::VibrantDark
         );
+        if matches!(self.state, State::SignedIn(_)) {
+            self.desktop.animate(window);
+        }
         let frame = self.scramble.as_ref().and_then(scramble::Scramble::frame);
-        if frame.is_some() || matches!(self.state, State::Preparing(_)) {
+        if frame.is_some() || matches!(self.state, State::Preparing(_) | State::LoadingQr(_)) {
             window.request_animation_frame();
         } else {
             self.scramble = None;
         }
-        let maximized = window.is_maximized();
         let mut root = div()
             .size_full()
             .track_focus(&self.focus)
             .key_context("Login")
-            .on_action(cx.listener(|this, _: &Paste, _, cx| this.paste(cx)))
-            .on_action(cx.listener(|this, _: &SignIn, _, cx| {
-                if !matches!(this.state, State::SignedIn(_)) {
-                    this.sign_in(cx);
-                }
-            }));
+            .on_key_down(cx.listener(Self::key))
+            .on_action(cx.listener(|this, _: &Submit, _, cx| this.submit_code(cx)));
         if let Some(start) = self.theme_changed {
             let t = start.elapsed().as_secs_f32() / 0.55;
             if t < 1. {
@@ -628,7 +1003,7 @@ impl Render for Login {
                             .h_full()
                             .overflow_hidden()
                             .child(
-                                self.content(theme, maximized, frame, cx)
+                                self.content(theme, window, frame, cx)
                                     .absolute()
                                     .top_0()
                                     .left(-left)
@@ -640,17 +1015,17 @@ impl Render for Login {
             }
             self.theme_changed = None;
         }
-        root.child(self.content(dark, maximized, frame, cx))
+        root.child(self.content(dark, window, frame, cx))
     }
 }
 
 fn main() {
+    media_cache::init();
     gpui_platform::application().run(|cx: &mut App| {
         cx.on_action(|_: &Quit, cx| cx.quit());
         cx.bind_keys([
             gpui::KeyBinding::new("ctrl-q", Quit, None),
-            gpui::KeyBinding::new("ctrl-v", Paste, Some("Login")),
-            gpui::KeyBinding::new("enter", SignIn, Some("Login")),
+            gpui::KeyBinding::new("enter", Submit, Some("Login")),
         ]);
         let bounds = Bounds::centered(None, size(px(1280.), px(720.)), cx);
         cx.open_window(
@@ -666,26 +1041,31 @@ fn main() {
                 ..Default::default()
             },
             |window, cx| {
-                tray::install(window);
-                cx.new(|cx| {
+                let language = Language::load();
+                tray::install(window, language);
+                let view = cx.new(|cx| {
                     cx.observe_window_appearance(window, |view: &mut Login, _, cx| {
-                        view.theme_changed = Some(Instant::now());
+                        view.theme_changed = view.desktop.animations().then(Instant::now);
                         cx.notify();
                     })
                     .detach();
                     let focus = cx.focus_handle();
                     window.focus(&focus, cx);
                     Login {
-                        language: Language::load(),
+                        desktop: desktop::Desktop::load(),
+                        pages: None,
+                        language,
                         scramble: None,
                         theme_changed: None,
                         colors: system_colors(cx),
-                        state: State::Ready,
-                        token: None,
+                        state: State::LoadingQr(Instant::now()),
+                        session: LoginSession::Empty,
                         task: None,
                         focus,
                     }
-                })
+                });
+                view.update(cx, |this, cx| this.restore(cx));
+                view
             },
         )
         .detach_and_log_err(cx);

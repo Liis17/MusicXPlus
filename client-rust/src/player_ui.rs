@@ -1,0 +1,546 @@
+use super::*;
+
+#[path = "full_player.rs"]
+mod full_player;
+use crate::{
+    State,
+    player::{Failure, Phase, PlayFrom},
+};
+use gpui::{Bounds, MouseButton, MouseDownEvent, canvas, fill, point, size};
+use std::{cell::Cell, rc::Rc};
+
+fn playback_error(t: Theme, s: &Strings, failure: Failure) -> gpui::AnyElement {
+    use library::Error;
+    let (label, code) = match failure {
+        Failure::NoSource => return t.label(s.no_source),
+        Failure::Request(Error::Timeout) => return t.label(s.track_timeout),
+        Failure::Request(Error::Http(n)) => (s.track_load_error, format!("HTTP {n}")),
+        Failure::Request(Error::Vk(n)) => (s.track_load_error, format!("VK {n}")),
+        Failure::Request(Error::InvalidToken | Error::ExpiredToken) => {
+            return t.label(s.music_denied);
+        }
+        Failure::Request(_) => return t.label(s.track_load_error),
+        Failure::Windows(0) => return t.label(s.device_error),
+        Failure::Windows(hr) => {
+            let label = if hr as u32 == 0xc00d36c4 {
+                s.track_format_error
+            } else {
+                s.device_error
+            };
+            (label, format!("0x{hr:08X}"))
+        }
+    };
+    div()
+        .flex()
+        .gap(px(6.))
+        .child(code)
+        .child(t.label(label))
+        .into_any_element()
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Slider {
+    Position,
+    Volume,
+}
+
+#[derive(Default)]
+pub(super) struct Sliders {
+    position: Rc<Cell<Bounds<Pixels>>>,
+    volume: Rc<Cell<Bounds<Pixels>>>,
+    drag: Option<(Slider, f64)>,
+}
+
+impl Sliders {
+    pub(super) fn dragging(&self) -> bool {
+        self.drag.is_some()
+    }
+
+    fn rect(&self, kind: Slider) -> &Rc<Cell<Bounds<Pixels>>> {
+        match kind {
+            Slider::Position => &self.position,
+            Slider::Volume => &self.volume,
+        }
+    }
+
+    fn render(
+        &self,
+        kind: Slider,
+        value: f64,
+        enabled: bool,
+        t: Theme,
+        cx: &Context<Login>,
+    ) -> Div {
+        let area = self.rect(kind).clone();
+        let value = value.clamp(0., 1.) as f32;
+        div()
+            .flex_1()
+            .min_w_0()
+            .h(px(26.))
+            .when(enabled, |d| {
+                d.cursor_pointer().on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |app, e: &MouseDownEvent, _, cx| {
+                        app.desktop.sliders.drag = Some((kind, value as f64));
+                        app.drag_slider(e.position.x, false, cx);
+                    }),
+                )
+            })
+            .child(
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, _, window, _| {
+                        let width = (bounds.size.width - px(14.)).max(px(1.));
+                        let origin = bounds.origin + point(px(7.), px(11.));
+                        let track = Bounds::new(origin, size(width, px(4.)));
+                        area.set(track);
+                        window.paint_quad(fill(track, t.muted.opacity(0.45)).corner_radii(px(2.)));
+                        if enabled {
+                            let amount = width * value;
+                            let played = Bounds::new(origin, size(amount, px(4.)));
+                            window.paint_quad(fill(played, t.accent).corner_radii(px(2.)));
+                            let center = origin + point(amount, px(2.));
+                            for (r, color) in [
+                                (7., t.edge),
+                                (6., rgb(if t.dark { 0x454545 } else { 0xffffff })),
+                                (4.5, t.accent),
+                            ] {
+                                let knob = Bounds::new(
+                                    center - point(px(r), px(r)),
+                                    size(px(r * 2.), px(r * 2.)),
+                                );
+                                window.paint_quad(fill(knob, color).corner_radii(px(r)));
+                            }
+                        }
+                    },
+                )
+                .size_full(),
+            )
+    }
+}
+
+impl Login {
+    pub(super) fn drag_slider(&mut self, x: Pixels, finish: bool, cx: &mut Context<Self>) {
+        let sliders = &mut self.desktop.sliders;
+        let Some((kind, _)) = sliders.drag else {
+            return;
+        };
+        let area = sliders.rect(kind).get();
+        let value = ((x - area.origin.x) / area.size.width.max(px(1.))).clamp(0., 1.) as f64;
+        sliders.drag = (!finish).then_some((kind, value));
+        match kind {
+            Slider::Volume => self.control(Action::Volume(value), cx),
+            Slider::Position if finish => {
+                self.control(Action::Seek(value * self.desktop.player.duration), cx)
+            }
+            Slider::Position => cx.notify(),
+        }
+    }
+
+    pub fn play_first(&mut self, cx: &mut Context<Self>) {
+        self.start_list(None, cx);
+    }
+
+    pub(super) fn choose_track(&mut self, index: usize, cx: &mut Context<Self>) {
+        let State::SignedIn(lib) = &self.state else {
+            return;
+        };
+        let Some((tracks, source)) = self.desktop.current_list(lib) else {
+            return;
+        };
+        let Some(track) = tracks.get(index) else {
+            return;
+        };
+        if track.restricted {
+            self.show_restriction(track.clone(), source, index, cx);
+            return;
+        }
+        let queue_page = self.desktop.nav.page == Page::Queue;
+        let q = &self.desktop.player.queue;
+        let selected = q.order.get(q.cursor) == Some(&index)
+            && (queue_page
+                || (q.source == source && track.key() == q.current().and_then(Track::key)));
+        if selected {
+            self.control(Action::Toggle, cx);
+        } else if queue_page {
+            let q = &mut self.desktop.player.queue;
+            if let Some(pos) = q.order.iter().position(|&item| item == index)
+                && q.select(pos)
+            {
+                self.play_current(PlayFrom::Click, cx);
+            }
+        } else {
+            self.start_list(Some(index), cx);
+        }
+    }
+
+    fn start_list(&mut self, index: Option<usize>, cx: &mut Context<Self>) {
+        let State::SignedIn(lib) = &self.state else {
+            return;
+        };
+        let Some((tracks, source)) = self.desktop.current_list(lib) else {
+            return;
+        };
+        let n = &self.desktop.nav;
+        let all = (n.group.is_none() || source != TrackSource::Library)
+            && n.search.text.trim().is_empty();
+        let indices: Vec<_> = if all {
+            (0..tracks.len()).collect()
+        } else {
+            self.desktop
+                .collect_rows(tracks, false)
+                .into_iter()
+                .map(|row| row.index)
+                .collect()
+        };
+        if !self
+            .desktop
+            .player
+            .queue
+            .start(tracks.clone(), source, indices, index, all)
+        {
+            return;
+        }
+        self.desktop.catalog.playing = None;
+        self.play_current(
+            if index.is_some() {
+                PlayFrom::Click
+            } else {
+                PlayFrom::Next
+            },
+            cx,
+        );
+    }
+}
+
+fn timestamp(seconds: f64) -> String {
+    let seconds = seconds as u64;
+    format!("{}:{:02}", seconds / 60, seconds % 60)
+}
+
+fn button(
+    id: &'static str,
+    glyph: &'static str,
+    t: Theme,
+    enabled: bool,
+    active: bool,
+) -> gpui::Stateful<Div> {
+    div()
+        .id(id)
+        .flex()
+        .flex_shrink_0()
+        .items_center()
+        .justify_center()
+        .size(px(if t.stage {
+            46.
+        } else if t.small {
+            32.
+        } else {
+            36.
+        }))
+        .rounded(px(5.))
+        .when(active, |d| {
+            d.text_color(t.accent).bg(t.accent.opacity(0.12))
+        })
+        .when(enabled, |d| {
+            d.cursor_pointer().hover(move |d| d.bg(t.hover))
+        })
+        .when(!enabled, |d| d.opacity(0.38))
+        .child(icon(glyph, if t.stage { 21. } else { 17. }))
+}
+
+impl Desktop {
+    pub(crate) fn cancel_seek(&mut self) {
+        if matches!(self.sliders.drag, Some((Slider::Position, _))) {
+            self.sliders.drag = None;
+        }
+    }
+
+    fn timeline(&self, t: Theme, cx: &Context<Login>) -> Div {
+        let p = &self.player;
+        let can_seek = matches!(p.phase, Phase::Playing | Phase::Paused) && p.duration > 0.;
+        let progress = match self.sliders.drag {
+            Some((Slider::Position, fraction)) => fraction,
+            _ if can_seek => (p.position / p.duration).clamp(0., 1.),
+            _ => 0.,
+        };
+        let time = |seconds| {
+            div()
+                .w(px(42.))
+                .flex_shrink_0()
+                .text_center()
+                .text_size(px(12.))
+                .text_color(t.muted)
+                .child(timestamp(seconds))
+        };
+        div()
+            .flex()
+            .items_center()
+            .flex_1()
+            .min_w_0()
+            .child(time(progress * p.duration))
+            .child(
+                self.sliders
+                    .render(Slider::Position, progress, can_seek, t, cx),
+            )
+            .child(time(p.duration))
+    }
+
+    fn volume(&self, t: Theme, cx: &Context<Login>) -> Div {
+        let p = &self.player;
+        let muted = p.volume == 0.;
+        div()
+            .flex()
+            .items_center()
+            .flex_shrink_0()
+            .w(px(if t.stage {
+                186.
+            } else if t.small {
+                96.
+            } else if t.narrow {
+                129.
+            } else {
+                164.
+            }))
+            .child(
+                button(
+                    "mute",
+                    if muted { "\u{e74f}" } else { "\u{e767}" },
+                    t,
+                    true,
+                    false,
+                )
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    let v = if muted {
+                        app.desktop.player.unmuted
+                    } else {
+                        0.
+                    };
+                    app.control(Action::Volume(v), cx);
+                })),
+            )
+            .child(self.sliders.render(Slider::Volume, p.volume, true, t, cx))
+    }
+
+    fn track_detail(&self, track: &Track, t: Theme, s: &Strings) -> gpui::AnyElement {
+        match self.player.phase {
+            Phase::Loading => t.label(s.loading_track),
+            Phase::Unavailable(failure) => playback_error(t, s, failure),
+            Phase::DeviceError => t.label(s.device_error),
+            _ => div()
+                .truncate()
+                .child(track.artist.clone())
+                .into_any_element(),
+        }
+    }
+
+    fn transport(&self, t: Theme, lib: &Library, cx: &Context<Login>) -> Div {
+        let p = &self.player;
+        let q = &p.queue;
+        let current = q.current();
+        let available = current.is_some()
+            || self
+                .current_list(lib)
+                .is_some_and(|(list, _)| list.iter().any(|track| !track.restricted));
+        let shuffled = q.shuffled;
+        let queue_page = self.nav.page == Page::Queue && !t.stage;
+        div()
+            .flex()
+            .items_center()
+            .justify_center()
+            .flex_shrink_0()
+            .gap(px(if t.stage {
+                16.
+            } else if t.small {
+                2.
+            } else {
+                10.
+            }))
+            .child(
+                button("shuffle", "\u{e8b1}", t, available, shuffled).when(available, |b| {
+                    b.on_click(
+                        cx.listener(move |a, _, _, cx| a.control(Action::Shuffle(!shuffled), cx)),
+                    )
+                }),
+            )
+            .child(
+                button("previous", "\u{e892}", t, current.is_some(), false)
+                    .on_click(cx.listener(|a, _, _, cx| a.control(Action::Previous, cx))),
+            )
+            .child(
+                div()
+                    .id("play-pause")
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded_full()
+                    .size(px(if t.stage {
+                        64.
+                    } else if t.small {
+                        38.
+                    } else {
+                        44.
+                    }))
+                    .bg(t.accent)
+                    .text_color(rgb(if t.dark { 0x101010 } else { 0xffffff }))
+                    .when(available, |d| {
+                        d.cursor_pointer()
+                            .hover(move |d| d.bg(t.accent.opacity(0.88)))
+                            .on_click(cx.listener(|a, _, _, cx| a.control(Action::Toggle, cx)))
+                    })
+                    .when(!available, |d| d.opacity(0.4))
+                    .child(icon(
+                        if p.playing() { "\u{e769}" } else { "\u{e768}" },
+                        if t.stage { 27. } else { 20. },
+                    )),
+            )
+            .child(
+                button("next", "\u{e893}", t, q.has_next(), false)
+                    .on_click(cx.listener(|a, _, _, cx| a.control(Action::Next, cx))),
+            )
+            .child(
+                button("queue", "\u{e8fd}", t, true, queue_page).on_click(cx.listener(
+                    |a, _, window, cx| {
+                        if window.is_fullscreen() {
+                            a.desktop.toggle_fullscreen(window, cx);
+                            a.desktop.navigate(Page::Queue);
+                        } else {
+                            a.desktop.toggle_queue();
+                        }
+                        cx.notify();
+                    },
+                )),
+            )
+    }
+
+    pub(super) fn mini_player(
+        &self,
+        lib: &Library,
+        t: Theme,
+        s: &Strings,
+        cx: &mut Context<Login>,
+    ) -> Div {
+        let p = &self.player;
+        let q = &p.queue;
+        let current = q.current();
+        let timeline = self.timeline(t, cx);
+        let transport = self.transport(t, lib, cx);
+        let volume = self.volume(t, cx);
+        let expand = button("enter-fullscreen", "\u{e740}", t, true, false)
+            .on_click(cx.listener(|a, _, w, cx| a.desktop.toggle_fullscreen(w, cx)));
+        let side = gpui::relative(if t.narrow { 0.25 } else { 0.28 });
+        let art_size = px(if t.small { 40. } else { 56. });
+        let info = div()
+            .id("open-player")
+            .when(current.is_some(), |d| {
+                d.cursor_pointer()
+                    .on_click(cx.listener(|a, _, w, cx| a.desktop.toggle_fullscreen(w, cx)))
+            })
+            .flex()
+            .items_center()
+            .min_w_0()
+            .gap(px(if t.small { 8. } else { 12. }))
+            .when(!t.small, |d| d.w(side).flex_shrink_0())
+            .when(t.small, |d| d.flex_1())
+            .child(if let Some(track) = current {
+                let image = track
+                    .artwork()
+                    .and_then(|url| self.covers.get(url, &lib.client, &cx.weak_entity(), cx));
+                if let Some(image) = image {
+                    gpui::img(image)
+                        .size(art_size)
+                        .flex_shrink_0()
+                        .rounded(px(6.))
+                        .into_any_element()
+                } else {
+                    cover_at(track.cover_name(), false, art_size / px(1.)).into_any_element()
+                }
+            } else {
+                div()
+                    .flex()
+                    .size(art_size)
+                    .flex_shrink_0()
+                    .rounded(px(6.))
+                    .items_center()
+                    .justify_center()
+                    .bg(t.card)
+                    .text_color(t.muted)
+                    .child(icon("\u{e8d6}", 21.))
+                    .into_any_element()
+            })
+            .child(if let Some(track) = current {
+                let detail = self.track_detail(track, t, s);
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .truncate()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(track.title.clone()),
+                    )
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(px(12.))
+                            .text_color(t.muted)
+                            .child(detail),
+                    )
+            } else {
+                div()
+                    .truncate()
+                    .text_color(t.muted)
+                    .child(t.label(s.select_track))
+            });
+        let bar = div()
+            .flex()
+            .flex_shrink_0()
+            .border_t_1()
+            .border_color(t.edge)
+            .px(px(if t.narrow { 12. } else { 22. }))
+            .py(px(10.))
+            .gap(px(10.));
+        if t.small {
+            bar.flex_col()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(info)
+                        .child(transport),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(timeline)
+                        .child(volume)
+                        .child(expand),
+                )
+        } else {
+            bar.items_center()
+                .child(info)
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_w_0()
+                        .gap(px(3.))
+                        .child(transport)
+                        .child(timeline),
+                )
+                .child(
+                    div()
+                        .w(side)
+                        .flex_shrink_0()
+                        .flex()
+                        .justify_end()
+                        .child(volume)
+                        .child(expand),
+                )
+        }
+    }
+}

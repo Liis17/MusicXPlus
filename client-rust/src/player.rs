@@ -1,0 +1,692 @@
+use crate::{
+    Login, State,
+    audio::{self, Action, Engine, Event},
+    library::{self, Track, matching_track},
+    media_cache::{self, Location, Source},
+    queue::Queue,
+    renewal,
+};
+use gpui::{Context, Task};
+use std::{
+    collections::VecDeque,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+use windows::Media::MediaPlaybackStatus;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Phase {
+    #[default]
+    Idle,
+    Loading,
+    Playing,
+    Paused,
+    Finished,
+    Unavailable(Failure),
+    DeviceError,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Failure {
+    NoSource,
+    Request(library::Error),
+    Windows(i32),
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum PlayFrom {
+    Click,
+    Previous,
+    Next,
+}
+
+enum Attempt {
+    Disk,
+    Link(Source),
+    Refresh,
+}
+
+pub struct Player {
+    pub queue: Queue,
+    pub phase: Phase,
+    pub position: f64,
+    pub duration: f64,
+    pub volume: f64,
+    pub unmuted: f64,
+    want_play: bool,
+    origin: PlayFrom,
+    engine: Option<Engine>,
+    events: Option<Task<()>>,
+    clock: Option<Task<()>>,
+    loading: Option<Task<()>>,
+    cancel: Arc<AtomicBool>,
+    generation: u64,
+    attempts: VecDeque<Attempt>,
+    page: Arc<Vec<Track>>,
+}
+
+impl Default for Player {
+    fn default() -> Self {
+        Self {
+            queue: Queue::default(),
+            phase: Phase::Idle,
+            position: 0.,
+            duration: 0.,
+            volume: 0.75,
+            unmuted: 0.75,
+            want_play: false,
+            origin: PlayFrom::Next,
+            engine: None,
+            events: None,
+            clock: None,
+            loading: None,
+            cancel: Arc::default(),
+            generation: 0,
+            attempts: VecDeque::new(),
+            page: Arc::default(),
+        }
+    }
+}
+
+impl Drop for Player {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+}
+
+impl Player {
+    pub fn large_artwork(&self) -> Option<&str> {
+        let track = self.queue.current()?;
+        let refreshed = matching_track(&self.page, track.key());
+        refreshed
+            .and_then(|t| t.large_thumb.as_deref())
+            .or(track.large_thumb.as_deref())
+            .or_else(|| refreshed.and_then(Track::artwork))
+            .or_else(|| track.artwork())
+    }
+
+    fn ensure_engine(&mut self, cx: &mut Context<Login>) -> windows::core::Result<()> {
+        if self.engine.is_some() {
+            return Ok(());
+        }
+        let (tx, rx) = async_channel::unbounded();
+        self.engine = Some(Engine::new(tx, self.volume)?);
+        self.events = Some(cx.spawn(async move |view, cx| {
+            while let Ok(event) = rx.recv().await {
+                if view
+                    .update(cx, |this, cx| this.player_event(event, cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        }));
+        Ok(())
+    }
+
+    fn cancel_attempt(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+        self.loading = None;
+        self.clock = None;
+        self.generation += 1;
+        if let Some(engine) = &mut self.engine {
+            engine.reset();
+        }
+    }
+
+    fn sync(&self) {
+        let Some(engine) = &self.engine else { return };
+        let status = match self.phase {
+            Phase::Playing => MediaPlaybackStatus::Playing,
+            Phase::Paused => MediaPlaybackStatus::Paused,
+            Phase::Loading => MediaPlaybackStatus::Changing,
+            _ => MediaPlaybackStatus::Stopped,
+        };
+        engine.status(status, self.queue.has_next(), self.queue.shuffled);
+        let _ = engine.timeline(self.position, self.duration);
+    }
+
+    // Return true only if a newly blocked current track needs an immediate successor.
+    pub fn extend_queue(
+        &mut self,
+        source: &library::TrackSource,
+        tracks: &Arc<Vec<Track>>,
+    ) -> bool {
+        if source != &self.queue.source || self.queue.tracks.is_empty() {
+            return false;
+        }
+        let had_next = self.queue.has_next();
+        self.queue.extend(source, tracks);
+        // A reopened playlist may have the same size, a different order or
+        // only its first page. Match those updates by owner and track ID.
+        if !Arc::ptr_eq(&self.queue.tracks, tracks) {
+            library::sync_restrictions(&mut self.queue.tracks, tracks);
+        }
+        let removed = self.queue.current().is_some_and(|t| t.restricted);
+        let successor = self.queue.prune_restricted(false);
+        if removed {
+            if successor && self.playing() {
+                return true;
+            }
+            self.stop_after_skip();
+        } else if had_next != self.queue.has_next() {
+            self.sync();
+        }
+        false
+    }
+
+    fn begin(&mut self) {
+        let track = self.queue.current().unwrap();
+        self.position = 0.;
+        self.duration = track.duration.unwrap_or(0) as f64;
+        self.phase = Phase::Loading;
+        self.want_play = true;
+        self.attempts.clear();
+        self.attempts.push_back(Attempt::Disk);
+        // A refreshed page can offer fewer formats than the original list.
+        let fresh =
+            matching_track(&self.page, track.key()).map_or(&[][..], |t| t.sources.as_slice());
+        self.attempts.extend(
+            fresh
+                .iter()
+                .chain(track.sources.iter().filter(|s| !fresh.contains(s)))
+                .cloned()
+                .map(Attempt::Link),
+        );
+        if track.key().is_some() {
+            self.attempts.push_back(Attempt::Refresh);
+        }
+        if let Some(engine) = &self.engine {
+            let _ = engine.metadata(track);
+        }
+        self.sync();
+    }
+
+    fn set_playing(&mut self, play: bool, cx: &mut Context<Login>) {
+        self.want_play = play;
+        let Some(engine) = &self.engine else { return };
+        if self.phase == Phase::Loading {
+            return;
+        }
+        self.clock = None;
+        if (if play { engine.play() } else { engine.pause() }).is_err() {
+            self.phase = Phase::DeviceError;
+            self.want_play = false;
+        } else if play {
+            self.phase = Phase::Playing;
+            self.clock = Some(cx.spawn(async move |view, cx| {
+                loop {
+                    smol::Timer::after(Duration::from_millis(250)).await;
+                    if view
+                        .update(cx, |this, cx| {
+                            let player = &mut this.desktop.player;
+                            if let Some(engine) = &player.engine
+                                && let Some(pos) = engine.position()
+                            {
+                                let previous = player.position;
+                                player.position = pos;
+                                player.duration = engine.duration().unwrap_or(player.duration);
+                                if previous as u64 != pos as u64 {
+                                    let _ = engine.timeline(pos, player.duration);
+                                }
+                                cx.notify();
+                            }
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            }));
+        } else {
+            self.phase = Phase::Paused;
+            self.position = engine.position().unwrap_or(self.position);
+        }
+        self.sync();
+    }
+
+    fn stop(&mut self, phase: Phase) {
+        self.cancel_attempt();
+        self.want_play = false;
+        self.position = 0.;
+        self.phase = phase;
+        self.attempts.clear();
+        self.sync();
+    }
+
+    fn stop_after_skip(&mut self) {
+        let current = self.queue.current();
+        self.duration = current.and_then(|t| t.duration).unwrap_or(0) as f64;
+        if let Some(track) = current {
+            if let Some(engine) = &self.engine {
+                let _ = engine.metadata(track);
+            }
+        } else {
+            self.engine = None;
+            self.events = None;
+        }
+        self.stop(Phase::Finished);
+    }
+
+    pub fn playing(&self) -> bool {
+        self.phase == Phase::Playing || (self.phase == Phase::Loading && self.want_play)
+    }
+
+    fn seek(&mut self, seconds: f64) {
+        let seconds = seconds.clamp(0., self.duration);
+        if matches!(self.phase, Phase::Playing | Phase::Paused)
+            && self
+                .engine
+                .as_ref()
+                .is_some_and(|engine| engine.seek(seconds))
+        {
+            self.position = seconds;
+            self.sync();
+        }
+    }
+}
+
+impl Login {
+    pub fn play_current(&mut self, origin: PlayFrom, cx: &mut Context<Self>) {
+        let player = &mut self.desktop.player;
+        if player.queue.current().is_none() {
+            return;
+        }
+        if player.ensure_engine(cx).is_err() {
+            player.phase = Phase::DeviceError;
+            cx.notify();
+            return;
+        }
+        player.origin = origin;
+        player.begin();
+        self.desktop.cancel_seek();
+        self.desktop.reveal_queue_track();
+        self.sync_player_cover(cx);
+        self.attempt_source(Failure::NoSource, cx);
+    }
+
+    pub fn sync_player_cover(&mut self, cx: &mut Context<Self>) {
+        let Some(url) = self
+            .desktop
+            .player
+            .queue
+            .current()
+            .and_then(Track::artwork)
+            .map(str::to_owned)
+        else {
+            return;
+        };
+        cx.spawn(async move |view, cx| {
+            let address = url.clone();
+            let Some(path) = smol::unblock(move || media_cache::cover_file(&address)).await else {
+                return;
+            };
+            let Ok(image) = audio::thumbnail(&path).await else {
+                return;
+            };
+            let _ = view.update(cx, |this, _| {
+                let player = &this.desktop.player;
+                if player.queue.current().and_then(Track::artwork) == Some(&url)
+                    && let Some(engine) = &player.engine
+                {
+                    let _ = engine.cover(&image);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn refreshed_sources(
+        &mut self,
+        page: Arc<Vec<Track>>,
+        track: &Track,
+        index: usize,
+        previous: Failure,
+        cx: &mut Context<Self>,
+    ) {
+        self.sync_restrictions(&page, cx);
+        let p = &mut self.desktop.player;
+        let origin = p.origin;
+        let can_continue = p.queue.prune_restricted(origin == PlayFrom::Previous);
+        let Some(fresh) = matching_track(&page, track.key()) else {
+            return self.attempt_source(previous, cx);
+        };
+        p.page = page.clone();
+        if !fresh.restricted {
+            p.attempts
+                .extend(fresh.sources.iter().cloned().map(Attempt::Link));
+            return self.attempt_source(previous, cx);
+        }
+        if origin != PlayFrom::Click && can_continue && p.want_play {
+            return self.play_current(origin, cx);
+        }
+        p.stop_after_skip();
+        if origin == PlayFrom::Click {
+            let source = p.queue.source.clone();
+            self.show_restriction(fresh.clone(), source, index, cx);
+        }
+        self.sync_player_cover(cx);
+        cx.notify();
+    }
+
+    fn attempt_source(&mut self, previous: Failure, cx: &mut Context<Self>) {
+        let p = &mut self.desktop.player;
+        p.cancel_attempt();
+        let (Some(attempt), State::SignedIn(lib)) = (p.attempts.pop_front(), &self.state) else {
+            p.stop(Phase::Unavailable(previous));
+            cx.notify();
+            return;
+        };
+        let generation = p.generation;
+        p.phase = Phase::Loading;
+        p.cancel = Arc::default();
+        let cancel = p.cancel.clone();
+        let account = lib.user_id;
+        let track = p.queue.current().unwrap().clone();
+        let index = p.queue.order[p.queue.cursor];
+        let client = lib.client.clone();
+        let refresh = if matches!(attempt, Attempt::Refresh) {
+            let offset = index.saturating_sub(library::PAGE_SIZE / 2);
+            self.session.current().cloned().map(|session| {
+                (
+                    session,
+                    lib.page_request(self.language.code(), p.queue.source.clone(), offset),
+                )
+            })
+        } else {
+            None
+        };
+        p.loading = Some(cx.spawn(async move |view, cx| {
+            if let Some((session, fetch)) = refresh {
+                let page = renewal::execute(session, fetch, |updated| {
+                    view.update(cx, |this, _| this.remember(updated))
+                        .map_err(|_| library::Error::Unavailable)
+                })
+                .await;
+                let _ = view.update(cx, |this, cx| {
+                    let p = &mut this.desktop.player;
+                    if p.generation != generation {
+                        return;
+                    }
+                    match page {
+                        Ok(page) => this.refreshed_sources(page, &track, index, previous, cx),
+                        Err(error) => this.attempt_source(Failure::Request(error), cx),
+                    }
+                });
+                return;
+            }
+            let location = smol::unblock(move || match attempt {
+                Attempt::Disk => media_cache::track_file(account, &track)
+                    .map(Location::File)
+                    .ok_or(previous),
+                Attempt::Link(source) => {
+                    media_cache::open(&client, account, &track, &source, &cancel)
+                        .map_err(Failure::Request)
+                }
+                Attempt::Refresh => Err(previous),
+            })
+            .await;
+            let source = match location {
+                Ok(loc) => {
+                    smol::future::or(
+                        async {
+                            audio::source(&loc)
+                                .await
+                                .map_err(|e| Failure::Windows(e.code().0))
+                        },
+                        async {
+                            smol::Timer::after(Duration::from_secs(30)).await;
+                            Err(Failure::Request(library::Error::Timeout))
+                        },
+                    )
+                    .await
+                }
+                Err(reason) => Err(reason),
+            };
+            let Ok(true) = view.update(cx, |this, cx| {
+                let p = &mut this.desktop.player;
+                if p.generation != generation {
+                    return false;
+                }
+                let Some(engine) = &mut p.engine else {
+                    return false;
+                };
+                match source.and_then(|source| {
+                    engine
+                        .open(&source, generation)
+                        .map_err(|e| Failure::Windows(e.code().0))
+                }) {
+                    Ok(()) => true,
+                    Err(reason) => {
+                        this.attempt_source(reason, cx);
+                        false
+                    }
+                }
+            }) else {
+                return;
+            };
+            // A stalled native manifest must not leave the controls in Loading forever.
+            smol::Timer::after(Duration::from_secs(30)).await;
+            let _ = view.update(cx, |this, cx| {
+                if this.desktop.player.generation == generation
+                    && this.desktop.player.phase == Phase::Loading
+                {
+                    this.attempt_source(Failure::Request(library::Error::Timeout), cx);
+                }
+            });
+        }));
+        cx.notify();
+    }
+
+    fn player_event(&mut self, event: Event, cx: &mut Context<Self>) {
+        let p = &mut self.desktop.player;
+        match event {
+            Event::Command(action) => self.control(action, cx),
+            Event::Opened(g) if g == p.generation && p.phase == Phase::Loading => {
+                p.loading = None;
+                p.duration = p
+                    .engine
+                    .as_ref()
+                    .and_then(Engine::duration)
+                    .unwrap_or(p.duration);
+                p.phase = Phase::Paused;
+                p.set_playing(p.want_play, cx);
+            }
+            Event::Ended(g) if g == p.generation => {
+                if p.queue.has_next() {
+                    p.queue.cursor += 1;
+                    self.play_current(PlayFrom::Next, cx);
+                } else {
+                    p.stop(Phase::Finished);
+                }
+            }
+            Event::Failed(g, code) if g == p.generation => {
+                self.attempt_source(Failure::Windows(code), cx)
+            }
+            _ => return,
+        }
+        cx.notify();
+    }
+
+    pub fn control(&mut self, action: Action, cx: &mut Context<Self>) {
+        let p = &mut self.desktop.player;
+        match action {
+            Action::Toggle | Action::Play if p.queue.current().is_none() => self.play_first(cx),
+            Action::Toggle | Action::Play | Action::Pause => {
+                let play = action == Action::Play || (action == Action::Toggle && !p.playing());
+                if matches!(p.phase, Phase::Loading | Phase::Playing | Phase::Paused) {
+                    p.set_playing(play, cx);
+                } else if play {
+                    self.play_current(PlayFrom::Next, cx);
+                }
+            }
+            Action::Stop => p.stop(Phase::Finished),
+            Action::Next if p.queue.has_next() => {
+                p.queue.cursor += 1;
+                self.play_current(PlayFrom::Next, cx);
+            }
+            Action::Previous if p.queue.current().is_some() => {
+                if p.position > 3. || p.queue.cursor == 0 {
+                    if matches!(p.phase, Phase::Playing | Phase::Paused) {
+                        p.seek(0.);
+                    } else {
+                        self.play_current(PlayFrom::Previous, cx);
+                    }
+                } else {
+                    p.queue.cursor -= 1;
+                    self.play_current(PlayFrom::Previous, cx);
+                }
+            }
+            Action::Shuffle(on) => {
+                p.queue.shuffle(on);
+                p.sync();
+                self.desktop.reveal_queue_track();
+            }
+            Action::Volume(volume) => {
+                p.volume = volume.clamp(0., 1.);
+                if p.volume > 0. {
+                    p.unmuted = p.volume;
+                }
+                if let Some(e) = &p.engine {
+                    let _ = e.volume(p.volume);
+                }
+            }
+            Action::Seek(position) => p.seek(position),
+            _ => return,
+        }
+        cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reopening_a_list_prunes_new_blocks_without_restarting_the_current_track() {
+        let mut rows = Arc::new(
+            serde_json::from_str::<Vec<Track>>(
+                r#"[
+            {"owner_id":1,"id":1,"artist":"A","title":"One"},
+            {"owner_id":1,"id":2,"artist":"A","title":"Two"},
+            {"owner_id":1,"id":3,"artist":"A","title":"Three"},
+            {"owner_id":1,"id":4,"artist":"A","title":"Four"}
+        ]"#,
+            )
+            .unwrap(),
+        );
+        let source = library::TrackSource::Similar(2, 1);
+        let mut p = Player::default();
+        p.queue.start(
+            rows.clone(),
+            source.clone(),
+            vec![0, 1, 2, 3],
+            Some(1),
+            true,
+        );
+        p.phase = Phase::Playing;
+        p.position = 31.;
+        Arc::make_mut(&mut rows)[0].restricted = true;
+        Arc::make_mut(&mut rows)[2].restricted = true;
+        assert!(!p.extend_queue(&source, &rows));
+        assert_eq!(p.queue.order, [1, 3]);
+        assert_eq!(p.queue.cursor, 0);
+        assert!(p.playing());
+        assert_eq!(p.position, 31.);
+        let mut reordered = rows.as_ref().clone();
+        reordered[1].restricted = true;
+        reordered.swap(0, 1);
+        reordered.push(rows[0].clone());
+        assert!(p.extend_queue(&source, &Arc::new(reordered)));
+        assert_eq!(p.queue.order, [3]);
+        assert_eq!(p.queue.current().unwrap().id, Some(4));
+        Arc::make_mut(&mut rows)[3].restricted = true;
+        assert!(!p.extend_queue(&source, &rows));
+        assert!(p.queue.current().is_none() && !p.playing());
+    }
+
+    #[test]
+    fn page_refresh_matches_owner_and_track_not_title_or_position() {
+        let page: Vec<Track> = serde_json::from_str(
+            r#"[
+            {"owner_id":4,"id":7,"artist":"A","title":"B"},
+            {"owner_id":5,"id":8,"artist":"A","title":"B"},
+            {"owner_id":5,"id":7,"artist":"A","title":"Updated"}
+        ]"#,
+        )
+        .unwrap();
+        let mut track = page[0].clone();
+        track.owner_id = Some(5);
+        assert_eq!(matching_track(&page, track.key()).unwrap().title, "Updated");
+        assert!(matching_track(&page[..2], track.key()).is_none());
+        track.owner_id = None;
+        assert!(matching_track(&page, track.key()).is_none());
+    }
+
+    #[test]
+    fn a_refreshed_page_does_not_hide_the_tracks_other_sources() {
+        let mut track: Track =
+            serde_json::from_str(r#"{"owner_id":4,"id":7,"artist":"A","title":"B"}"#).unwrap();
+        track.sources = media_cache::sources(&serde_json::json!({
+            "url":"https://cdn.vk.com/a.mp3",
+            "audio_streams":[{"type":"hls_ts","url":"https://cdn.vk.com/a.m3u8"}]
+        }));
+        let mut other = track.clone();
+        other.sources.truncate(1);
+        let mut p = Player::default();
+        p.queue.start(
+            Arc::new(vec![track]),
+            library::TrackSource::Library,
+            vec![0],
+            Some(0),
+            true,
+        );
+        p.page = Arc::new(vec![other]);
+        p.begin();
+        assert!(matches!(
+            p.attempts.make_contiguous(),
+            [
+                Attempt::Disk,
+                Attempt::Link(_),
+                Attempt::Link(_),
+                Attempt::Refresh
+            ]
+        ));
+    }
+
+    #[test]
+    fn sqlite_track_tries_disk_then_refresh_and_reuses_resolved_page() {
+        let track: Track =
+            serde_json::from_str(r#"{"owner_id":4,"id":7,"artist":"A","title":"B"}"#).unwrap();
+        let mut p = Player::default();
+        p.queue.start(
+            Arc::new(vec![track.clone()]),
+            library::TrackSource::Library,
+            vec![0],
+            Some(0),
+            true,
+        );
+        p.begin();
+        assert!(matches!(
+            p.attempts.make_contiguous(),
+            [Attempt::Disk, Attempt::Refresh]
+        ));
+        let mut fresh = track;
+        fresh.sources =
+            media_cache::sources(&serde_json::json!({"url":"https://example.vk.com/song.mp3"}));
+        p.page = Arc::new(vec![fresh]);
+        p.begin();
+        assert!(matches!(
+            p.attempts.make_contiguous(),
+            [Attempt::Disk, Attempt::Link(_), Attempt::Refresh]
+        ));
+        let cancel = p.cancel.clone();
+        let generation = p.generation;
+        p.stop(Phase::Finished);
+        assert!(cancel.load(Ordering::Relaxed));
+        assert!(p.generation > generation && p.attempts.is_empty() && !p.playing());
+    }
+}
