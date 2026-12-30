@@ -27,6 +27,8 @@ mod catalog;
 mod collection_grid;
 #[path = "dialog.rs"]
 pub(crate) mod dialog;
+#[path = "like.rs"]
+mod like;
 #[path = "player_ui.rs"]
 mod player_ui;
 #[path = "queue_panel.rs"]
@@ -146,6 +148,7 @@ pub struct Desktop {
     track_slide: player_ui::TrackSlide,
     nav: Navigation,
     catalog: catalog::Catalog,
+    likes: like::Likes,
     restriction: Option<restriction::Dialog>,
     confirm: Option<Confirm>,
     collapse: Transition,
@@ -266,6 +269,7 @@ impl Desktop {
         self.track_slide = Default::default();
         self.nav = Navigation::default();
         self.catalog = Default::default();
+        self.likes = Default::default();
         self.restriction = None;
         self.confirm = None;
         self.collapse = Transition::default();
@@ -1810,8 +1814,9 @@ impl Desktop {
                 .order
                 .get(self.player.queue.cursor)
                 .copied();
-            let current = self.player.queue.current().and_then(Track::key);
+            let current = self.player.queue.current().and_then(Track::origin);
             let same_list = self.player.queue.source == source;
+            let by_key = source == TrackSource::Library && current.is_some();
             let playing = self.player.playing();
             let list_id = (n.page as usize) * 10 + (tab as usize) * 2;
             let list = gpui::uniform_list(("tracks", list_id), count, move |range, _, cx| {
@@ -1822,8 +1827,8 @@ impl Desktop {
                         let blocked = track.restricted;
                         let active = !blocked
                             && same_list
-                            && selected == Some(row.index)
-                            && current == track.key();
+                            && (by_key || selected == Some(row.index))
+                            && current == track.origin();
                         let album = track
                             .album
                             .as_ref()

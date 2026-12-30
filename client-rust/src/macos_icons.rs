@@ -50,6 +50,12 @@ fn symbol(glyph: &str) -> &'static [u8] {
         "\u{e8fd}" => path!("M3 5H5M9 5H21M3 12H5M9 12H21M3 19H5M9 19H21"),
         "\u{e921}" => path!("M3 4H21V20H3ZM7 15H17"),
         "\u{e995}" => path!("M3 10V14M8 5V19M13 2V22M18 7V17M22 10V14"),
+        "\u{eb51}" => {
+            path!("M12 21L4 13A5 5 0 0 1 11 6L12 7L13 6A5 5 0 0 1 20 13Z")
+        }
+        "\u{eb52}" => {
+            br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path stroke="black" stroke-width="1.9" stroke-linejoin="round" d="M12 21L4 13A5 5 0 0 1 11 6L12 7L13 6A5 5 0 0 1 20 13Z"/></svg>"#
+        }
         "\u{f3b1}" => path!("M11 3H4V21H11M9 12H22M17 7L22 12L17 17"),
         _ => path!("M9 8A3 3 0 1 1 13 11Q12 12 12 14M12 18V19"),
     }
@@ -86,8 +92,8 @@ mod tests {
             "\u{e700}", "\u{e70d}", "\u{e711}", "\u{e713}", "\u{e721}", "\u{e72b}", "\u{e72e}",
             "\u{e734}", "\u{e73f}", "\u{e740}", "\u{e74f}", "\u{e767}", "\u{e768}", "\u{e769}",
             "\u{e774}", "\u{e77b}", "\u{e790}", "\u{e7e8}", "\u{e892}", "\u{e893}", "\u{e8ac}",
-            "\u{e8b1}", "\u{e8d6}", "\u{e8fd}", "\u{e921}", "\u{e995}", "\u{f3b1}", "\u{f5b0}",
-            "\u{f8ae}",
+            "\u{e8b1}", "\u{e8d6}", "\u{e8fd}", "\u{e921}", "\u{e995}", "\u{eb51}", "\u{eb52}",
+            "\u{f3b1}", "\u{f5b0}", "\u{f8ae}",
         ] {
             let svg = symbol(glyph);
             assert_ne!(svg, symbol(""), "{glyph:?}");

@@ -3,8 +3,9 @@ use rusqlite::Connection;
 use std::{fs, time::Duration};
 
 // Older snapshots discarded VK restrictions. Rebuild the list once so the
-// unrequested tail is safe to use when constructing a queue.
-const VERSION: u8 = 2;
+// unrequested tail is safe to use when constructing a queue. The third version
+// adds the original of each saved copy, which liked tracks are recognized by.
+const VERSION: u8 = 3;
 
 pub struct Snapshot {
     total: Option<u64>,
@@ -156,6 +157,7 @@ mod tests {
             .map(|id| Track {
                 sources: Vec::new(),
                 restricted: false,
+                release_key: None,
                 popup: None,
                 owner_id: Some(-22),
                 id: Some(id),

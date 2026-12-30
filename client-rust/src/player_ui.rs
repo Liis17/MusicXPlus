@@ -223,9 +223,12 @@ impl Login {
             return;
         }
         let q = &self.desktop.player.queue;
-        let selected = q.order.get(q.cursor) == Some(&index)
-            && q.source == source
-            && track.key() == q.current().and_then(Track::key);
+        let key = track.origin();
+        // Likes insert and remove library rows, so their positions and IDs can differ from the queue.
+        let by_key = source == TrackSource::Library && key.is_some();
+        let selected = q.source == source
+            && (by_key || q.order.get(q.cursor) == Some(&index))
+            && key == q.current().and_then(Track::origin);
         if selected {
             self.control(Action::Toggle, cx);
         } else {
@@ -277,7 +280,7 @@ fn timestamp(seconds: f64) -> String {
     format!("{}:{:02}", seconds / 60, seconds % 60)
 }
 
-fn button(
+pub(super) fn button(
     id: &'static str,
     glyph: &'static str,
     t: Theme,
@@ -390,6 +393,9 @@ impl Desktop {
     }
 
     fn track_detail(&self, track: &Track, t: Theme, s: &Strings) -> gpui::AnyElement {
+        if let Some(error) = self.like_error(track, s) {
+            return div().truncate().child(error).into_any_element();
+        }
         match self.player.phase {
             Phase::Loading => t.label(s.loading_track),
             Phase::Unavailable(failure) => playback_error(t, s, failure),
@@ -608,12 +614,14 @@ impl Desktop {
         let mut lines = div()
             .relative()
             .h(px(side))
-            .flex_1()
             .min_w_0()
-            .overflow_hidden();
+            .overflow_hidden()
+            // The lines are placed over an invisible copy, so the slot is as wide as the text.
+            .child(text(q.current(), false).invisible());
         if let Some((track, offset)) = slide.leaving() {
             let track = track.as_ref();
             art = art.child(self.mini_artwork(track, offset, side, lib, t, cx));
+            lines = lines.child(text(track, true).invisible());
             lines = lines.child(line(offset).child(text(track, true).flex_1().min_w_0()));
         }
         let current = q.current();
@@ -625,6 +633,7 @@ impl Desktop {
             .gap(px(if t.small { 10. } else { 14. }))
             .child(art.child(self.mini_artwork(current, offset, side, lib, t, cx)))
             .child(lines.child(line(offset).child(text(current, false).flex_1().min_w_0())))
+            .children(self.like_button(lib, t, cx))
     }
 
     pub(super) fn mini_player(
