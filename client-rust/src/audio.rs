@@ -1,5 +1,6 @@
 use crate::{
     audio_bands::{BANDS, FREQUENCIES, MAX_GAIN},
+    growing,
     library::Track,
     media_cache::Location,
     player::Action,
@@ -142,16 +143,16 @@ pub async fn load(
     graph: Option<Graph>,
     output: &Sender<Event>,
 ) -> Result<Media> {
-    if let Location::File(path) = location
-        && let Ok(media) = file(path, graph, output).await
+    if matches!(location, Location::File(_) | Location::Partial(_))
+        && let Ok(media) = file(location, graph, output).await
     {
         return Ok(media);
     }
     source(location).await.map(Media::Stream)
 }
 
-async fn file(path: &Path, graph: Option<Graph>, output: &Sender<Event>) -> Result<Media> {
-    let source = MediaSource::CreateFromStorageFile(&local_file(path).await?)?;
+async fn file(location: &Location, graph: Option<Graph>, output: &Sender<Event>) -> Result<Media> {
+    let source = source(location).await?;
     let graph = match graph {
         Some(graph) => graph,
         None => Graph::new(output).await?,
@@ -167,6 +168,14 @@ async fn file(path: &Path, graph: Option<Graph>, output: &Sender<Event>) -> Resu
 async fn source(location: &Location) -> Result<MediaSource> {
     match location {
         Location::File(path) => MediaSource::CreateFromStorageFile(&local_file(path).await?),
+        Location::Partial(download) => {
+            let mime = match download.kind {
+                "mp3" => "audio/mpeg".into(),
+                "m4a" => "audio/mp4".into(),
+                kind => format!("audio/{kind}"),
+            };
+            MediaSource::CreateFromStream(&growing::stream(download), &mime.into())
+        }
         Location::Stream(url) => MediaSource::CreateFromUri(&Uri::CreateUri(&url.as_str().into())?),
         Location::Manifest { url, mime, bytes } => {
             let uri = Uri::CreateUri(&url.as_str().into())?;
@@ -297,7 +306,8 @@ impl Engine {
             let _ = graph.graph.Stop();
         }
         if let Some(node) = self.file.take() {
-            let _ = node.Close();
+            // Windows waits half a second for a read in progress.
+            smol::unblock(move || node.Close()).detach();
         }
     }
 
@@ -411,6 +421,15 @@ impl Engine {
             let _ = band.SetGain(factor(gain));
         }
         let _ = self.volume(self.volume);
+    }
+    // The downloaded part of a stream, from 0 to 1.
+    pub fn stream_loaded(&self) -> Option<f64> {
+        let ranges = self.session.GetBufferedRanges().ok()?;
+        let end = ranges
+            .into_iter()
+            .map(|range| seconds(range.End))
+            .fold(0., f64::max);
+        Some((end / self.duration()?).min(1.))
     }
     pub fn plays_file(&self) -> bool {
         self.file.is_some()

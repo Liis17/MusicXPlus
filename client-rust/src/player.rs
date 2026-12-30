@@ -12,6 +12,7 @@ use crate::{
     audio::{self, Engine, Event},
     audio_bands::BANDS,
     cache,
+    download::Download,
     loudness::{self, Loudness},
     media_cache::Location,
     renewal,
@@ -116,6 +117,21 @@ pub struct Player {
     resume: f64,
     #[cfg(windows)]
     file: Option<PathBuf>,
+    // The current track while its file is still arriving.
+    #[cfg(windows)]
+    download: Option<Arc<Download>>,
+    #[cfg(windows)]
+    feeding: Option<Task<()>>,
+    // Playback waits for the network. The phase stays as the user left it.
+    pub buffering: bool,
+    // Where to continue after the wait. Windows blocks on a seek to a missing part.
+    #[cfg(windows)]
+    target: Option<f64>,
+    // Where the last download broke, to give up on the second failure there.
+    #[cfg(windows)]
+    broken: Option<f64>,
+    // The downloaded part of the timeline, from 0 to 1.
+    pub loaded: f64,
     #[cfg(windows)]
     loudness: Option<Loudness>,
     #[cfg(windows)]
@@ -148,6 +164,16 @@ impl Default for Player {
             #[cfg(windows)]
             file: None,
             #[cfg(windows)]
+            download: None,
+            #[cfg(windows)]
+            feeding: None,
+            buffering: false,
+            #[cfg(windows)]
+            target: None,
+            #[cfg(windows)]
+            broken: None,
+            loaded: 0.,
+            #[cfg(windows)]
             loudness: None,
             #[cfg(windows)]
             measuring: None,
@@ -175,7 +201,32 @@ impl Player {
     // False for a stream, which goes past the equalizer.
     #[cfg(windows)]
     pub fn plays_file(&self) -> bool {
-        self.file.is_some()
+        self.file.is_some() || self.download.is_some()
+    }
+
+    // Pause before the sound catches up with the download and go on once there is enough.
+    #[cfg(windows)]
+    fn feed(&mut self) {
+        let Some(download) = &self.download else {
+            return;
+        };
+        self.loaded = download.loaded();
+        let Some(engine) = &self.engine else { return };
+        let position = self.target.or_else(|| engine.position()).unwrap_or(0.);
+        let ahead = download.playable() * self.duration - position;
+        if self.buffering && (ahead > 3. || download.playable().is_infinite()) {
+            self.buffering = false;
+            if let Some(target) = self.target.take() {
+                engine.seek(target);
+            }
+            if self.phase == Phase::Playing && engine.play().is_err() {
+                self.phase = Phase::DeviceError;
+                self.want_play = false;
+            }
+        } else if !self.buffering && self.phase == Phase::Playing && ahead < 1. {
+            self.buffering = true;
+            let _ = engine.pause();
+        }
     }
 
     #[cfg(windows)]
@@ -210,9 +261,14 @@ impl Player {
         self.loading = None;
         self.clock = None;
         self.generation += 1;
+        self.buffering = false;
+        self.loaded = 0.;
         #[cfg(windows)]
         {
             self.file = None;
+            self.download = None;
+            self.feeding = None;
+            self.target = None;
             self.loudness = None;
             self.measuring = None;
             if let Some(engine) = &mut self.engine {
@@ -335,7 +391,14 @@ impl Player {
             return;
         }
         self.clock = None;
-        if (if play { engine.play() } else { engine.pause() }).is_err() {
+        let started = play && !self.buffering;
+        if (if started {
+            engine.play()
+        } else {
+            engine.pause()
+        })
+        .is_err()
+        {
             self.phase = Phase::DeviceError;
             self.want_play = false;
         } else if play {
@@ -347,8 +410,12 @@ impl Player {
                         .update(cx, |this, cx| {
                             let player = &mut this.desktop.player;
                             if let Some(engine) = &player.engine
+                                && player.target.is_none()
                                 && let Some(pos) = engine.position()
                             {
+                                if !engine.plays_file() {
+                                    player.loaded = engine.stream_loaded().unwrap_or(0.);
+                                }
                                 let previous = player.position;
                                 player.position = pos;
                                 player.duration = engine.duration().unwrap_or(player.duration);
@@ -366,7 +433,8 @@ impl Player {
             }));
         } else {
             self.phase = Phase::Paused;
-            self.position = engine.position().unwrap_or(self.position);
+            let position = self.target.or_else(|| engine.position());
+            self.position = position.unwrap_or(self.position);
         }
         self.sync();
     }
@@ -410,6 +478,22 @@ impl Player {
     fn seek(&mut self, seconds: f64) {
         let seconds = seconds.clamp(0., self.duration);
         if matches!(self.phase, Phase::Playing | Phase::Paused)
+            && let (Some(download), Some(engine)) = (&self.download, &self.engine)
+        {
+            self.target = None;
+            if download.playable() * self.duration < seconds + 1. {
+                self.target = Some(seconds);
+                self.buffering = true;
+                let _ = engine.pause();
+            } else {
+                engine.seek(seconds);
+            }
+            self.position = seconds;
+            self.feed();
+            self.sync();
+            return;
+        }
+        if matches!(self.phase, Phase::Playing | Phase::Paused)
             && self
                 .engine
                 .as_ref()
@@ -434,6 +518,7 @@ impl Login {
             return;
         }
         player.origin = origin;
+        player.broken = None;
         player.begin();
         self.desktop.cancel_seek();
         if origin == PlayFrom::Click {
@@ -460,23 +545,82 @@ impl Login {
         let p = &mut self.desktop.player;
         p.measuring = None;
         let Some(engine) = &p.engine else { return };
-        let gain = p.loudness.filter(|_| on).map_or(1., Loudness::gain);
+        let gain = match p.loudness {
+            _ if !on => 1.,
+            Some(loudness) => loudness.gain(),
+            None if p.download.is_some() => loudness::USUAL_GAIN,
+            None => 1.,
+        };
         engine.gain(gain);
         if !on || p.loudness.is_some() {
             return;
         }
-        // The setting was turned on after this file had been opened.
+        self.measure(gain, cx);
+    }
+
+    // The whole file is needed to measure it, so the volume changes after the start.
+    fn measure(&mut self, from: f64, cx: &mut Context<Self>) {
+        let p = &mut self.desktop.player;
         let Some(path) = p.file.clone() else { return };
         p.measuring = Some(cx.spawn(async move |view, cx| {
             let loudness = smol::unblock(move || loudness::measure(&path)).await;
-            let _ = view.update(cx, |this, _| {
-                let p = &mut this.desktop.player;
-                p.loudness = loudness;
-                if let (Some(engine), Some(loudness)) = (&p.engine, loudness) {
-                    engine.gain(loudness.gain());
-                }
-            });
+            let to = loudness.map_or(1., Loudness::gain);
+            const STEPS: i32 = 40;
+            for step in 1..=STEPS {
+                let gain = from * (to / from).powf(f64::from(step) / f64::from(STEPS));
+                let _ = view.update(cx, |this, _| {
+                    let p = &mut this.desktop.player;
+                    p.loudness = loudness;
+                    if let Some(engine) = &p.engine {
+                        engine.gain(gain);
+                    }
+                });
+                smol::Timer::after(Duration::from_millis(50)).await;
+            }
         }));
+    }
+
+    fn follow_download(&mut self, cx: &mut Context<Self>) {
+        self.desktop.player.feeding = Some(cx.spawn(async move |view, cx| {
+            while let Ok(true) = view.update(cx, |this, cx| this.download_step(cx)) {
+                smol::Timer::after(Duration::from_millis(100)).await;
+            }
+        }));
+    }
+
+    // Return false after the download is over.
+    fn download_step(&mut self, cx: &mut Context<Self>) -> bool {
+        let p = &mut self.desktop.player;
+        let opened = matches!(p.phase, Phase::Playing | Phase::Paused);
+        let Some(end) = p.download.as_ref().filter(|_| opened).map(|d| d.finished()) else {
+            return p.phase == Phase::Loading;
+        };
+        p.feed();
+        cx.notify();
+        match end {
+            None => true,
+            Some(Ok(path)) => {
+                p.file = Some(path);
+                p.download = None;
+                if self.desktop.normalization() {
+                    self.measure(loudness::USUAL_GAIN, cx);
+                }
+                false
+            }
+            // Play what has arrived, then ask for the track again from that place.
+            Some(Err(())) if !p.buffering => true,
+            Some(Err(())) => {
+                if p.broken.is_some_and(|place| p.position < place + 1.) {
+                    p.stop(Phase::Unavailable(Failure::Request(
+                        library::Error::Unavailable,
+                    )));
+                } else {
+                    p.broken = Some(p.position);
+                    self.reopen(cx);
+                }
+                false
+            }
+        }
     }
 
     pub fn sync_player_cover(&mut self, cx: &mut Context<Self>) {
@@ -608,7 +752,11 @@ impl Login {
                 Ok(Location::File(path)) => Some(path.clone()),
                 _ => None,
             };
-            // Measure first, so the volume does not jump after the track starts.
+            let download = match &location {
+                Ok(Location::Partial(download)) => Some(download.clone()),
+                _ => None,
+            };
+            // Measure a complete file first, so the volume does not change after the start.
             let loudness = match file.clone().filter(|_| normalize) {
                 Some(path) => smol::unblock(move || loudness::measure(&path)).await,
                 None => None,
@@ -622,7 +770,14 @@ impl Login {
                                 .map_err(|e| Failure::Windows(e.code().0))
                         },
                         async {
-                            smol::Timer::after(Duration::from_secs(30)).await;
+                            // Without range requests an MP3 opens only after the download.
+                            let limit = if download.is_some() { 90 } else { 30 };
+                            for _ in 0..limit * 5 {
+                                smol::Timer::after(Duration::from_millis(200)).await;
+                                if download.as_ref().is_some_and(|d| d.failed()) {
+                                    return Err(Failure::Request(library::Error::Unavailable));
+                                }
+                            }
                             Err(Failure::Request(library::Error::Timeout))
                         },
                     )
@@ -646,6 +801,14 @@ impl Login {
                     Ok(()) => {
                         p.file = file.filter(|_| engine.plays_file());
                         p.loudness = loudness;
+                        p.loaded = if p.file.is_some() { 1. } else { 0. };
+                        if engine.plays_file()
+                            && let Some(download) = download
+                        {
+                            p.download = Some(download);
+                            p.buffering = true;
+                            this.follow_download(cx);
+                        }
                         this.apply_normalization(cx);
                         this.desktop.apply_equalizer();
                         true
@@ -686,6 +849,7 @@ impl Login {
                 if p.resume > 0. {
                     p.seek(p.resume);
                 }
+                p.feed();
                 p.set_playing(p.want_play, cx);
                 if let (State::SignedIn(lib), Some(track)) = (&self.state, p.queue.current())
                     && track.key().is_some()
@@ -708,7 +872,7 @@ impl Login {
             Event::DeviceChanged => {
                 let closed = p.engine.as_mut().is_some_and(Engine::close_graph);
                 // A load in progress may already have built a graph for the old device.
-                if p.phase != Phase::Loading && !(closed && p.file.is_some()) {
+                if p.phase != Phase::Loading && !(closed && p.plays_file()) {
                     return;
                 }
                 self.reopen(cx);

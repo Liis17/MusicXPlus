@@ -10,6 +10,10 @@ mod cache;
 mod covers;
 mod credentials;
 mod desktop;
+#[cfg(any(windows, test))]
+mod download;
+#[cfg(windows)]
+mod growing;
 mod i18n;
 #[cfg(windows)]
 mod identity;

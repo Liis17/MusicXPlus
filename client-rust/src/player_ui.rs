@@ -130,6 +130,7 @@ impl Sliders {
         &self,
         kind: Slider,
         value: f64,
+        loaded: f64,
         enabled: bool,
         t: Theme,
         cx: &Context<Login>,
@@ -164,6 +165,11 @@ impl Sliders {
                             fill(track, t.muted.opacity(if t.stage { 0.45 } else { 0.3 }))
                                 .corner_radii(px(2.)),
                         );
+                        if loaded > 0. {
+                            let part = Bounds::new(origin, size(width * loaded as f32, px(4.)));
+                            window
+                                .paint_quad(fill(part, t.muted.opacity(0.35)).corner_radii(px(2.)));
+                        }
                         if enabled {
                             let amount = width * value;
                             let played = Bounds::new(origin, size(amount, px(4.)));
@@ -366,10 +372,14 @@ impl Desktop {
             .flex_1()
             .min_w_0()
             .child(time(progress * p.duration))
-            .child(
-                self.sliders
-                    .render(Slider::Position, progress, can_seek, t, cx),
-            )
+            .child(self.sliders.render(
+                Slider::Position,
+                progress,
+                self.player.loaded,
+                can_seek,
+                t,
+                cx,
+            ))
             .child(time(p.duration))
     }
 
@@ -407,7 +417,10 @@ impl Desktop {
                     app.control(Action::Volume(v), cx);
                 })),
             )
-            .child(self.sliders.render(Slider::Volume, p.volume, true, t, cx))
+            .child(
+                self.sliders
+                    .render(Slider::Volume, p.volume, 0., true, t, cx),
+            )
     }
 
     fn track_detail(&self, track: &Track, t: Theme, s: &Strings) -> gpui::AnyElement {
@@ -416,6 +429,7 @@ impl Desktop {
         }
         match self.player.phase {
             Phase::Loading => t.label(s.loading_track),
+            Phase::Playing if self.player.buffering => t.label(s.loading_track),
             Phase::Unavailable(failure) => playback_error(t, s, failure),
             Phase::DeviceError => t.label(s.device_error),
             _ => div()

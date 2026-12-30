@@ -1,6 +1,9 @@
 use crate::library;
 #[cfg(any(windows, test))]
-use crate::library::{Error, Track};
+use crate::{
+    download::Download,
+    library::{Error, Track},
+};
 use gpui::RenderImage;
 use reqwest::{Url, blocking::Client};
 use serde_json::Value;
@@ -40,6 +43,7 @@ pub struct Source {
 )]
 pub enum Location {
     File(PathBuf),
+    Partial(Arc<Download>),
     Stream(Url),
     Manifest {
         url: Url,
@@ -90,6 +94,18 @@ pub fn init() {
     if let Some(root) = crate::paths::media() {
         for dir in [".cover", ".track"] {
             let _ = fs::create_dir_all(root.join(dir));
+        }
+        // Left by downloads that were running when the app closed.
+        for entry in fs::read_dir(root.join(".track"))
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with("mx-") && name.ends_with(".part") {
+                let _ = fs::remove_file(entry.path());
+            }
         }
     }
 }
@@ -159,7 +175,7 @@ fn publish(path: &Path, write: impl FnOnce(&mut File) -> io::Result<()>) -> io::
 }
 
 #[cfg(any(windows, test))]
-fn audio_type(header: &[u8]) -> Option<&'static str> {
+pub fn audio_type(header: &[u8]) -> Option<&'static str> {
     match header {
         [b'I', b'D', b'3', ..] => Some("mp3"),
         [0xff, b, ..] if b & 0xf6 == 0xf0 => Some("aac"),
@@ -274,7 +290,7 @@ pub fn open(
     account: u64,
     track: &Track,
     source: &Source,
-    cancelled: &AtomicBool,
+    cancelled: &Arc<AtomicBool>,
 ) -> Result<Location, Error> {
     let mut url = source.url.clone();
     // This client has automatic redirects disabled. Recheck every media host
@@ -343,11 +359,31 @@ pub fn open(
         {
             return Ok(Location::Stream(url));
         }
-        return match save_audio(&base, prefix.as_slice().chain(response), length, cancelled) {
-            Ok(path) => {
-                trim(base.parent().unwrap(), &path, MAX_AUDIO_CACHE);
-                Ok(Location::File(path))
+        let dir = base.parent().unwrap().to_owned();
+        let saved = match length {
+            // Playback starts while the rest is still on its way.
+            Some(total) => {
+                let done = move |path: &Path| trim(&dir, path, MAX_AUDIO_CACHE);
+                Download::start(
+                    &base,
+                    prefix,
+                    response,
+                    total,
+                    client.clone(),
+                    cancelled.clone(),
+                    done,
+                )
+                .map(Location::Partial)
             }
+            None => {
+                save_audio(&base, prefix.as_slice().chain(response), None, cancelled).map(|path| {
+                    trim(&dir, &path, MAX_AUDIO_CACHE);
+                    Location::File(path)
+                })
+            }
+        };
+        return match saved {
+            Ok(location) => Ok(location),
             Err(e)
                 if matches!(
                     e.kind(),
@@ -453,7 +489,7 @@ mod tests {
             url,
             adaptive: false,
         };
-        let location = open(&client, 42, &track, &source, &AtomicBool::new(false));
+        let location = open(&client, 42, &track, &source, &Default::default());
         reply.join().unwrap();
         let Location::Manifest { url, bytes, mime } = location.unwrap() else {
             panic!("playlist was not recognized before reaching Windows");

@@ -6,6 +6,8 @@ use windows::{
 };
 
 const TARGET: f64 = -14.;
+// Suits a modern track of -9 LUFS until the whole file can be measured.
+pub const USUAL_GAIN: f64 = 0.56;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Loudness {
