@@ -275,6 +275,13 @@ impl Player {
         self.phase == Phase::Playing || (self.phase == Phase::Loading && self.want_play)
     }
 
+    pub fn window_title(&self) -> String {
+        match self.queue.current() {
+            Some(track) if self.playing() => format!("{} — {}", track.title, track.artist),
+            _ => "MusicX+".into(),
+        }
+    }
+
     fn seek(&mut self, seconds: f64) {
         let seconds = seconds.clamp(0., self.duration);
         if matches!(self.phase, Phase::Playing | Phase::Paused)
@@ -656,6 +663,24 @@ mod tests {
                 Attempt::Refresh
             ]
         ));
+    }
+
+    #[test]
+    fn window_title_names_the_track_only_while_it_plays() {
+        let track: Track = serde_json::from_str(r#"{"artist":"A","title":"B"}"#).unwrap();
+        let mut p = Player::default();
+        assert_eq!(p.window_title(), "MusicX+");
+        p.queue.start(
+            Arc::new(vec![track]),
+            library::TrackSource::Library,
+            vec![0],
+            Some(0),
+            true,
+        );
+        p.begin();
+        assert_eq!(p.window_title(), "B — A");
+        p.phase = Phase::Paused;
+        assert_eq!(p.window_title(), "MusicX+");
     }
 
     #[test]

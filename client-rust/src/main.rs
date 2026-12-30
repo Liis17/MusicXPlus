@@ -7,6 +7,7 @@ mod covers;
 mod credentials;
 mod desktop;
 mod i18n;
+mod identity;
 mod library;
 mod media_cache;
 mod otp;
@@ -1014,6 +1015,7 @@ impl Render for Login {
 fn main() {
     media_cache::init();
     gpui_platform::application().run(|cx: &mut App| {
+        identity::register(cx);
         cx.on_action(|_: &Quit, cx| cx.quit());
         cx.bind_keys([
             gpui::KeyBinding::new("ctrl-q", Quit, None),
@@ -1064,6 +1066,17 @@ fn main() {
                         focus,
                     }
                 });
+                // Rendering stops while the window is minimized, but notifications do not.
+                let mut shown = String::from("MusicX+");
+                window
+                    .observe(&view, cx, move |view, window, cx| {
+                        let title = view.read(cx).desktop.player.window_title();
+                        if title != shown {
+                            window.set_window_title(&title);
+                            shown = title;
+                        }
+                    })
+                    .detach();
                 view.update(cx, |this, cx| this.restore(cx));
                 view
             },

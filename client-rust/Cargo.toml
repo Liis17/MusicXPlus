@@ -19,8 +19,9 @@ raw-window-handle = "0.6"
 windows = { version = "0.62", features = [
     "Foundation", "Media_Core", "Media_Playback", "Media_Streaming_Adaptive",
     "Storage_Streams", "UI_ViewManagement",
-    "Win32_Security_Credentials", "Win32_System_LibraryLoader",
-    "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging",
+    "Win32_Security_Credentials", "Win32_Storage_EnhancedStorage", "Win32_Storage_FileSystem",
+    "Win32_System_Com_StructuredStorage", "Win32_System_Variant", "Win32_System_LibraryLoader",
+    "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell_PropertiesSystem", "Win32_UI_WindowsAndMessaging",
 ] }
 rusqlite = { version = "0.40.2", features = ["bundled"] }
 
