@@ -85,7 +85,7 @@ pub struct Track {
     // Temporary URLs are only valid in the current session. Never persist them in SQLite.
     #[serde(skip)]
     pub sources: Vec<crate::media_cache::Source>,
-    #[serde(skip)]
+    #[serde(default)]
     pub restricted: bool,
     #[serde(default, deserialize_with = "thumbnail")]
     pub thumb: Option<String>,
@@ -991,11 +991,9 @@ mod tests {
         assert!(tracks[0].restricted);
         assert!(tracks[1..].iter().all(|track| !track.restricted));
         assert_eq!(tracks[3].sources.len(), 1);
-        assert!(
-            !serde_json::to_string(&tracks[..])
-                .unwrap()
-                .contains("restricted")
-        );
+        let stored = serde_json::to_value(&tracks[..]).unwrap();
+        assert_eq!(stored[0]["restricted"], true);
+        assert!(stored[0].get("content_restricted").is_none());
     }
 
     #[test]

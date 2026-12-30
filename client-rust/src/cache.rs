@@ -2,6 +2,10 @@ use crate::library::Track;
 use rusqlite::Connection;
 use std::{fs, path::PathBuf, time::Duration};
 
+// Older snapshots discarded VK restrictions. Rebuild the list once so the
+// unrequested tail is safe to use when constructing a queue.
+const VERSION: u8 = 2;
+
 pub struct Snapshot {
     total: Option<u64>,
     tracks: Vec<Track>,
@@ -39,9 +43,7 @@ fn read(db: &Connection, user_id: u64) -> Option<Snapshot> {
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .ok()?;
-    // Unversioned snapshots predate cover URLs. Rebuild them once instead of
-    // keeping the rest of the library without artwork after a partial refresh.
-    let (1, tracks) = serde_json::from_slice::<(u8, Vec<Track>)>(&data).ok()? else {
+    let (VERSION, tracks) = serde_json::from_slice::<(u8, Vec<Track>)>(&data).ok()? else {
         return None;
     };
     Some(Snapshot {
@@ -58,7 +60,7 @@ pub fn save(user_id: u64, total: Option<u64>, tracks: &[Track]) {
 
 // A single statement replaces a complete snapshot atomically. Never store raw VK responses.
 fn write(db: &Connection, user_id: u64, total: Option<u64>, tracks: &[Track]) -> Option<usize> {
-    let data = serde_json::to_vec(&(1u8, tracks)).ok()?;
+    let data = serde_json::to_vec(&(VERSION, tracks)).ok()?;
     db.execute(
         "INSERT INTO libraries(user_id,total,tracks) VALUES (?1,?2,?3)
          ON CONFLICT(user_id) DO UPDATE SET total=excluded.total, tracks=excluded.tracks
@@ -127,6 +129,25 @@ mod tests {
                 artist: "Same artist".into(),
             })
             .collect()
+    }
+
+    #[test]
+    fn cached_tail_preserves_vk_restrictions_without_treating_missing_urls_as_blocks() {
+        let db = Connection::open_in_memory().unwrap();
+        init(&db).unwrap();
+        let mut list = tracks(0..260);
+        list[253].restricted = true;
+        db.execute(
+            "INSERT INTO libraries(user_id,total,tracks) VALUES (2,260,?1)",
+            [serde_json::to_vec(&(1u8, &list)).unwrap()],
+        )
+        .unwrap();
+        assert!(read(&db, 2).is_none());
+        write(&db, 2, Some(260), &list).unwrap();
+        let cached = read(&db, 2).unwrap();
+        let tail = cached.tail(Some(260), &list[..250]).unwrap();
+        assert!(tail[3].restricted);
+        assert!(!tail[4].restricted && tail[4].sources.is_empty());
     }
 
     #[test]

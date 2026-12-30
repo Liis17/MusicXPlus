@@ -18,10 +18,26 @@ impl Queue {
         &mut self,
         tracks: Arc<Vec<Track>>,
         source: TrackSource,
-        indices: Vec<usize>,
-        cursor: usize,
+        mut indices: Vec<usize>,
+        selected: Option<usize>,
         follow_pages: bool,
-    ) {
+    ) -> bool {
+        // Keep source indices intact for duplicate tracks, filtered views and
+        // refresh offsets. Only the playback order omits restricted entries.
+        indices.retain(|&i| !tracks[i].restricted);
+        if indices.is_empty() {
+            return false;
+        }
+        let cursor = match selected {
+            Some(index) => {
+                let Some(cursor) = indices.iter().position(|&i| i == index) else {
+                    return false;
+                };
+                cursor
+            }
+            None if self.shuffled => fastrand::usize(..indices.len()),
+            None => 0,
+        };
         self.tracks = tracks;
         self.source = source;
         self.order = indices;
@@ -30,6 +46,7 @@ impl Queue {
         if self.shuffled {
             self.shuffle_from_current();
         }
+        true
     }
 
     pub fn current(&self) -> Option<&Track> {
@@ -85,7 +102,8 @@ impl Queue {
             self.detach();
             return;
         }
-        self.order.extend(self.tracks.len()..tracks.len());
+        self.order
+            .extend((self.tracks.len()..tracks.len()).filter(|&i| !tracks[i].restricted));
         self.tracks = tracks.clone();
         if self.shuffled {
             fastrand::shuffle(&mut self.order[self.cursor + 1..]);
@@ -108,13 +126,64 @@ mod tests {
     }
 
     #[test]
+    fn restricted_rows_are_never_in_the_order_even_after_paging_and_shuffle() {
+        let mut list = tracks(8);
+        for i in [0, 2, 5, 7] {
+            Arc::make_mut(&mut list)[i].restricted = true;
+        }
+        let mut q = Queue::default();
+        q.start(
+            Arc::new(list[..4].to_vec()),
+            TrackSource::Library,
+            (0..4).collect(),
+            Some(3),
+            true,
+        );
+        assert_eq!(q.order, [1, 3]);
+        assert_eq!(q.cursor, 1);
+        q.shuffle(true);
+        q.extend(&TrackSource::Library, &list);
+        assert_eq!(q.order[0], 3);
+        assert!(q.order.iter().all(|&index| !list[index].restricted));
+        q.shuffle(false);
+        assert_eq!(q.order, [1, 3, 4, 6]);
+        assert_eq!(q.cursor, 1);
+    }
+
+    #[test]
+    fn rejected_selection_does_not_replace_a_playing_queue() {
+        let mut q = Queue::default();
+        let mut list = tracks(5);
+        Arc::make_mut(&mut list)[1].restricted = true;
+        assert!(q.start(
+            list.clone(),
+            TrackSource::Library,
+            vec![1, 2, 4],
+            None,
+            false
+        ));
+        assert_eq!(q.order, [2, 4]);
+        q.select(1);
+        assert!(!q.start(
+            list.clone(),
+            TrackSource::Library,
+            vec![0, 1],
+            Some(1),
+            false
+        ));
+        assert!(!q.start(list, TrackSource::Library, vec![1], None, false));
+        assert_eq!(q.order, [2, 4]);
+        assert_eq!(q.cursor, 1);
+    }
+
+    #[test]
     fn shuffle_preserves_selected_occurrence_and_restores_filtered_order() {
         let mut q = Queue::default();
         q.start(
             tracks(10),
             TrackSource::Library,
             vec![0, 2, 4, 7, 9],
-            2,
+            Some(4),
             false,
         );
         q.shuffle(true);
@@ -137,7 +206,7 @@ mod tests {
             access_key: None,
         });
         let mut q = Queue::default();
-        q.start(tracks(2), source.clone(), vec![0, 1], 0, true);
+        q.start(tracks(2), source.clone(), vec![0, 1], Some(0), true);
         let mut updated = tracks(3);
         Arc::make_mut(&mut updated)[0].id = Some(17);
         q.extend(&source, &updated);
@@ -149,7 +218,13 @@ mod tests {
     fn pagination_only_shuffles_the_unplayed_tail() {
         let mut q = Queue::default();
         q.shuffle(true);
-        q.start(tracks(4), TrackSource::Library, (0..4).collect(), 3, true);
+        q.start(
+            tracks(4),
+            TrackSource::Library,
+            (0..4).collect(),
+            Some(3),
+            true,
+        );
         assert_eq!(q.order[0], 3);
         q.select(2);
         let heard = q.order[..3].to_owned();

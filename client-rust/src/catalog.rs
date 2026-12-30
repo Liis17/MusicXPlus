@@ -261,7 +261,7 @@ mod tests {
             d.catalog.selection.items.clone(),
             source.clone(),
             vec![0],
-            0,
+            Some(0),
             true,
         );
         d.navigate(Page::Profile);

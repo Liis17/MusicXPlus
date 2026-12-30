@@ -191,23 +191,14 @@ impl Login {
                 .map(|row| row.index)
                 .collect()
         };
-        if indices.is_empty() {
-            return;
-        }
-        let cursor = match index {
-            Some(index) => {
-                let Some(cursor) = indices.iter().position(|&item| item == index) else {
-                    return;
-                };
-                cursor
-            }
-            None if self.desktop.player.queue.shuffled => fastrand::usize(..indices.len()),
-            None => 0,
-        };
-        self.desktop
+        if !self
+            .desktop
             .player
             .queue
-            .start(tracks.clone(), source, indices, cursor, all);
+            .start(tracks.clone(), source, indices, index, all)
+        {
+            return;
+        }
         self.desktop.catalog.playing = None;
         self.play_current(cx);
     }
@@ -341,7 +332,7 @@ impl Desktop {
         let available = current.is_some()
             || self
                 .current_list(lib)
-                .is_some_and(|(list, _)| !list.is_empty());
+                .is_some_and(|(list, _)| list.iter().any(|track| !track.restricted));
         let shuffled = q.shuffled;
         let queue_page = self.nav.page == Page::Queue && !t.stage;
         div()

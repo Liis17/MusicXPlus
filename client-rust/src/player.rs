@@ -538,7 +538,7 @@ mod tests {
             Arc::new(vec![track]),
             library::TrackSource::Library,
             vec![0],
-            0,
+            Some(0),
             true,
         );
         p.page = Arc::new(vec![other]);
@@ -563,7 +563,7 @@ mod tests {
             Arc::new(vec![track.clone()]),
             library::TrackSource::Library,
             vec![0],
-            0,
+            Some(0),
             true,
         );
         p.begin();
