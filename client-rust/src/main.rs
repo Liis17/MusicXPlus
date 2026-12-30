@@ -27,9 +27,9 @@ gpui::actions!(musicx, [Quit, Submit]);
 use gpui::{
     App, Context, FontWeight, TitlebarOptions, Window, WindowAppearance,
     WindowBackgroundAppearance, WindowControlArea, WindowOptions, div, prelude::*, px, rgb, rgba,
-    size, svg,
+    size,
 };
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 use windows::{
     Foundation::TypedEventHandler,
@@ -99,6 +99,9 @@ fn system_colors(cx: &mut Context<Login>) -> Option<UISettings> {
     }
     Some(settings)
 }
+
+static LOGO: LazyLock<Option<Arc<gpui::RenderImage>>> =
+    LazyLock::new(|| library::decode_image(include_bytes!("../musicx.ico"), 128));
 
 const DESKTOP_TITLE_HEIGHT: f32 = 44.;
 const ACCOUNT_WIDTH: f32 = 46.;
@@ -749,12 +752,7 @@ impl Login {
             .border_1()
             .border_color(rgba(0x00000015))
             .bg(surface)
-            .child(
-                svg()
-                    .data(include_bytes!("vk.svg"))
-                    .size(px(64.))
-                    .text_color(rgb(0x0077ff)),
-            )
+            .children(LOGO.clone().map(|logo| gpui::img(logo).size(px(64.))))
             .child(
                 div()
                     .mt(px(20.))
@@ -899,18 +897,7 @@ impl Login {
             .child(
                 div()
                     .flex()
-                    .gap(px(20.))
                     .mt(px(20.))
-                    .child(
-                        link(text.signup)
-                            .id("signup")
-                            .on_click(|_, _, cx| cx.open_url("https://vk.ru/join")),
-                    )
-                    .child(
-                        link(text.help)
-                            .id("help")
-                            .on_click(|_, _, cx| cx.open_url("https://vk.com/support")),
-                    )
                     .child(link(text.switch_to).id("language").on_click(cx.listener(
                         |this, _, _, cx| {
                             this.switch_language();
