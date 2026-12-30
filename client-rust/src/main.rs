@@ -63,7 +63,7 @@ enum State {
         auth: Arc<auth::Auth>,
         qr: auth::Qr,
         expires: Instant,
-        code: otp::Code,
+        code: Box<otp::Code>,
         error: bool,
         submitting: bool,
     },
@@ -423,7 +423,7 @@ impl Login {
                                 auth: state_auth,
                                 qr: state_qr,
                                 expires,
-                                code: otp::Code::default(),
+                                code: Box::default(),
                                 error: false,
                                 submitting: false,
                             };
@@ -519,7 +519,7 @@ impl Login {
                             ..
                         } = &mut this.state
                         {
-                            *code = otp::Code::default();
+                            code.clear();
                             *error = true;
                             *submitting = false;
                         }
@@ -947,6 +947,12 @@ impl Render for Login {
         );
         if matches!(self.state, State::SignedIn(_)) {
             self.desktop.animate(window);
+        }
+        let animated = self.desktop.animations();
+        if let State::Otp { code, .. } = &mut self.state
+            && code.animate(Instant::now(), animated)
+        {
+            window.request_animation_frame();
         }
         let frame = self.scramble.as_ref().and_then(scramble::Scramble::frame);
         if frame.is_some() || matches!(self.state, State::Preparing(_) | State::LoadingQr(_)) {
