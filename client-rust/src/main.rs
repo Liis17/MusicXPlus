@@ -2,6 +2,7 @@
 
 mod audio;
 mod auth;
+mod autostart;
 mod cache;
 mod covers;
 mod credentials;
@@ -1054,6 +1055,7 @@ fn main() {
             gpui::KeyBinding::new("enter", Submit, Some("Login")),
         ]);
         let desktop = desktop::Desktop::load();
+        let in_tray = autostart::starts_in_tray();
         cx.open_window(
             WindowOptions {
                 titlebar: Some(TitlebarOptions {
@@ -1064,11 +1066,26 @@ fn main() {
                 window_bounds: Some(desktop.window_bounds(cx)),
                 window_min_size: Some(size(px(420.), px(630.))),
                 window_background: WindowBackgroundAppearance::MicaBackdrop,
+                show: !in_tray,
+                focus: !in_tray,
                 ..Default::default()
             },
-            |window, cx| {
+            move |window, cx| {
                 let language = Language::load();
                 tray::install(window, language);
+                if in_tray {
+                    let (show, shown) = async_channel::bounded(1);
+                    if !tray::start_hidden(window, show.clone()) {
+                        let _ = show.try_send(());
+                    }
+                    window
+                        .spawn(cx, async move |cx| {
+                            if shown.recv().await.is_ok() {
+                                let _ = cx.update(|window, _| window.activate_window());
+                            }
+                        })
+                        .detach();
+                }
                 let view = cx.new(|cx| {
                     cx.observe_window_appearance(window, |view: &mut Login, _, cx| {
                         view.theme_changed = view.desktop.animations().then(Instant::now);
@@ -1076,8 +1093,8 @@ fn main() {
                     })
                     .detach();
                     cx.observe_window_bounds(window, |view, window, cx| {
-                        // A minimized window does not report whether it was maximized.
-                        if !tray::minimized(window) {
+                        // A hidden window does not report its real size and state.
+                        if !tray::hidden(window) {
                             view.remember_window(window.window_bounds(), cx);
                         }
                     })

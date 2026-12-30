@@ -1,6 +1,7 @@
 use crate::{
     Language, Login,
     audio::Action,
+    autostart::Autostart,
     i18n::Strings,
     library::{self, Library, Track, TrackSource},
     scramble, tray,
@@ -55,6 +56,7 @@ struct Preferences {
     volume: f64,
     unmuted: f64,
     normalize: bool,
+    tray_icon: tray::IconStyle,
 }
 impl Default for Preferences {
     fn default() -> Self {
@@ -67,6 +69,7 @@ impl Default for Preferences {
             volume: 0.75,
             unmuted: 0.75,
             normalize: false,
+            tray_icon: Default::default(),
         }
     }
 }
@@ -108,7 +111,8 @@ struct Navigation {
     search: crate::search::Search,
     page_entry: Transition,
     tab_entry: Transition,
-    language_menu: bool,
+    // The open drop-down list in the settings.
+    menu: Option<&'static str>,
     scroll: crate::scroll::Scroll,
 }
 impl Navigation {
@@ -118,7 +122,7 @@ impl Navigation {
     }
 
     fn search_changed(&mut self) {
-        self.language_menu = false;
+        self.menu = None;
         // Results from VK stay in place until the next request.
         if self.page != Page::Search {
             self.scroll = Default::default();
@@ -142,6 +146,7 @@ pub struct Desktop {
     account: u64,
     save_error: bool,
     pub session_save_error: bool,
+    autostart: Autostart,
 }
 
 fn path(file: &str) -> Option<PathBuf> {
@@ -207,8 +212,10 @@ impl Desktop {
     pub fn load() -> Self {
         let prefs: Preferences = read("settings.json");
         tray::CLOSE_TO_TRAY.store(!prefs.quit_on_close, std::sync::atomic::Ordering::Relaxed);
+        prefs.tray_icon.apply();
         Self {
             prefs,
+            autostart: Autostart::load(),
             ..Self::default()
         }
     }
@@ -268,7 +275,7 @@ impl Desktop {
             }
             self.nav.end_drag();
             self.nav.search.active = false;
-            self.nav.language_menu = false;
+            self.nav.menu = None;
             self.before_queue = Some(std::mem::replace(&mut self.nav, next));
         } else if let Some(saved) = self.before_queue.take().filter(|n| n.page == page) {
             self.nav = saved;
@@ -358,8 +365,8 @@ impl Desktop {
         let k = &event.keystroke;
         let old = n.search.text.clone();
         if k.key == "escape" {
-            if n.language_menu {
-                n.language_menu = false;
+            if n.menu.is_some() {
+                n.menu = None;
             } else if n.search.active || !n.search.text.is_empty() {
                 n.search = Default::default();
             } else if n.group.is_some() {
@@ -767,7 +774,7 @@ impl Desktop {
     pub fn toggle_fullscreen(&mut self, window: &gpui::Window, cx: &mut Context<Login>) {
         self.nav.end_drag();
         self.nav.search.active = false;
-        self.nav.language_menu = false;
+        self.nav.menu = None;
         self.account_menu = false;
         self.sliders = Default::default();
         window.toggle_fullscreen();
@@ -1134,6 +1141,7 @@ impl Desktop {
                 cx,
             );
         }
+        const LANGUAGES: [Language; 2] = [Language::Russian, Language::English];
         let language_name = |lang| {
             if lang == Language::Russian {
                 "Русский"
@@ -1141,60 +1149,68 @@ impl Desktop {
                 "English"
             }
         };
-        let menu = div()
-            .relative()
-            .child(
-                t.button(language_name(lang))
-                    .id("lang")
-                    .w(px(130.))
-                    .gap(px(12.))
-                    .child(icon("\u{e70d}", 10.))
-                    .on_click(cx.listener(|a, _, _, cx| {
-                        a.desktop.nav.language_menu = !a.desktop.nav.language_menu;
-                        cx.notify();
-                    })),
-            )
-            .when(self.nav.language_menu, |d| {
-                d.child(gpui::deferred(
-                    div()
-                        .absolute()
-                        .top(px(35.))
-                        .right_0()
-                        .w(px(140.))
-                        .rounded(px(8.))
-                        .p(px(4.))
-                        .shadow_md()
-                        .bg(rgb(if t.dark { 0x303030 } else { 0xfafafa }))
-                        .id("languages")
-                        .on_mouse_down_out(cx.listener(|a, _, _, cx| {
-                            a.desktop.nav.language_menu = false;
+        // A WinUI combo box opens with the selected item over the button.
+        let combo = |id: &'static str,
+                     options: Vec<&'static str>,
+                     selected: usize,
+                     pick: fn(&mut Login, usize, &mut Context<Login>)| {
+            let close = move |a: &mut Login, cx: &mut Context<Login>| {
+                a.desktop.nav.menu = None;
+                cx.notify();
+            };
+            div()
+                .relative()
+                .flex_shrink_0()
+                .child(
+                    t.button(options[selected])
+                        .id(id)
+                        .w(px(130.))
+                        .justify_between()
+                        .child(icon("\u{e70d}", 10.))
+                        .on_click(cx.listener(move |a, _, _, cx| {
+                            a.desktop.nav.menu = Some(id);
                             cx.notify();
-                        }))
-                        .children([Language::Russian, Language::English].map(|option| {
-                            div()
-                                .id(option.code())
-                                .flex()
-                                .relative()
-                                .items_center()
-                                .h(px(36.))
-                                .rounded(px(4.))
-                                .pl(px(14.))
-                                .cursor_pointer()
-                                .when(option == lang, |d| d.bg(t.hover).child(t.marker()))
-                                .hover(move |d| d.bg(t.hover))
-                                .child(language_name(option))
-                                .on_click(cx.listener(move |a, _, _, cx| {
-                                    a.desktop.nav.language_menu = false;
-                                    if a.language != option {
-                                        // The text matched rows in the previous language.
-                                        a.desktop.nav.search = Default::default();
-                                        a.switch_language();
-                                    }
-                                    cx.notify();
-                                }))
                         })),
-                ))
-            });
+                )
+                .when(self.nav.menu == Some(id), |d| {
+                    d.child(gpui::deferred(
+                        div()
+                            .absolute()
+                            .top(px(-6. - 36. * selected as f32))
+                            .right(px(-5.))
+                            .w(px(140.))
+                            .rounded(px(8.))
+                            .p(px(4.))
+                            .border_1()
+                            .border_color(t.edge)
+                            .shadow_md()
+                            .bg(rgb(if t.dark { 0x303030 } else { 0xfafafa }))
+                            .id("options")
+                            .occlude()
+                            .on_mouse_down_out(cx.listener(move |a, _, _, cx| close(a, cx)))
+                            .children(options.into_iter().enumerate().map(|(i, option)| {
+                                div()
+                                    .id(i)
+                                    .flex()
+                                    .relative()
+                                    .items_center()
+                                    .h(px(36.))
+                                    .rounded(px(4.))
+                                    .pl(px(14.))
+                                    .cursor_pointer()
+                                    .when(i == selected, |d| d.bg(t.hover).child(t.marker()))
+                                    .hover(move |d| d.bg(t.hover))
+                                    .child(t.label(option))
+                                    .on_click(cx.listener(move |a, _, _, cx| {
+                                        close(a, cx);
+                                        if i != selected {
+                                            pick(a, i, cx);
+                                        }
+                                    }))
+                            })),
+                    ))
+                })
+        };
         let line = || div().flex().items_center().gap(px(16.));
         let account = div()
             .flex()
@@ -1260,7 +1276,16 @@ impl Desktop {
                         language_name(Language::Russian),
                         language_name(Language::English),
                     ]),
-                    row("\u{e774}", s.language, None).child(menu),
+                    row("\u{e774}", s.language, None).child(combo(
+                        "lang",
+                        LANGUAGES.map(language_name).to_vec(),
+                        LANGUAGES.iter().position(|l| *l == lang).unwrap_or(0),
+                        |a, _, _| {
+                            // The text matched rows in the previous language.
+                            a.desktop.nav.search = Default::default();
+                            a.switch_language();
+                        },
+                    )),
                 ),
                 (
                     found(&[s.compact, s.compact_hint]),
@@ -1281,22 +1306,57 @@ impl Desktop {
             ],
         ));
         rows.extend(section(
-            s.behavior,
+            s.playback,
+            vec![(
+                found(&[s.normalize, s.normalize_hint]),
+                row("\u{e767}", s.normalize, Some(s.normalize_hint)).child(toggle(
+                    "normalize",
+                    self.normalization(),
+                    |p| p.normalize = !p.normalize,
+                )),
+            )],
+        ));
+        let icons = [s.icon_color, s.icon_white, s.icon_black];
+        let starts = [s.start_off, s.start_window, s.start_tray];
+        rows.extend(section(
+            s.application,
             vec![
-                (
-                    found(&[s.normalize, s.normalize_hint]),
-                    row("\u{e767}", s.normalize, Some(s.normalize_hint)).child(toggle(
-                        "normalize",
-                        self.normalization(),
-                        |p| p.normalize = !p.normalize,
-                    )),
-                ),
                 (
                     found(&[s.tray, s.tray_hint]),
                     row("\u{e921}", s.tray, Some(s.tray_hint)).child(toggle(
                         "tray",
                         !self.prefs.quit_on_close,
                         |p| p.quit_on_close = !p.quit_on_close,
+                    )),
+                ),
+                (
+                    found(&[s.tray_icon, s.tray_icon_hint]) || found(&icons),
+                    row("\u{e790}", s.tray_icon, Some(s.tray_icon_hint)).child(combo(
+                        "tray-icon",
+                        icons.to_vec(),
+                        self.prefs.tray_icon as usize,
+                        |a, i, _| {
+                            let d = &mut a.desktop;
+                            d.prefs.tray_icon = tray::IconStyle::ALL[i];
+                            d.prefs.tray_icon.apply();
+                            d.save_prefs();
+                        },
+                    )),
+                ),
+                (
+                    found(&[s.autostart, s.autostart_hint]) || found(&starts),
+                    row("\u{e7e8}", s.autostart, Some(s.autostart_hint)).child(combo(
+                        "autostart",
+                        starts.to_vec(),
+                        self.autostart as usize,
+                        |a, i, _| {
+                            let d = &mut a.desktop;
+                            let mode = Autostart::ALL[i];
+                            d.save_error = mode.save().is_err();
+                            if !d.save_error {
+                                d.autostart = mode;
+                            }
+                        },
                     )),
                 ),
             ],
