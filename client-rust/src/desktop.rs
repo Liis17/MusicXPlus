@@ -143,11 +143,7 @@ pub struct Desktop {
 }
 
 fn path(file: &str) -> Option<PathBuf> {
-    Some(
-        PathBuf::from(std::env::var_os("LOCALAPPDATA")?)
-            .join("MusicXPlus")
-            .join(file),
-    )
+    Some(crate::paths::data()?.join(file))
 }
 fn read<T: serde::de::DeserializeOwned + Default>(file: &str) -> T {
     path(file)

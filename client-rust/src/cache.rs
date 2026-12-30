@@ -1,6 +1,6 @@
 use crate::library::Track;
 use rusqlite::Connection;
-use std::{fs, path::PathBuf, time::Duration};
+use std::{fs, time::Duration};
 
 // Older snapshots discarded VK restrictions. Rebuild the list once so the
 // unrequested tail is safe to use when constructing a queue.
@@ -12,7 +12,7 @@ pub struct Snapshot {
 }
 
 fn open() -> Option<Connection> {
-    let dir = PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("MusicXPlus");
+    let dir = crate::paths::data()?;
     fs::create_dir_all(&dir).ok()?;
     let db = Connection::open(dir.join("library.sqlite3")).ok()?;
     init(&db)?;

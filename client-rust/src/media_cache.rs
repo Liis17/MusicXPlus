@@ -74,12 +74,8 @@ pub fn sources(item: &Value) -> Vec<Source> {
     result.into_iter().map(|(_, source)| source).collect()
 }
 
-fn root() -> Option<PathBuf> {
-    Some(std::env::current_exe().ok()?.parent()?.join(".temp"))
-}
-
 pub fn init() {
-    if let Some(root) = root() {
+    if let Some(root) = crate::paths::media() {
         for dir in [".cover", ".track"] {
             let _ = fs::create_dir_all(root.join(dir));
         }
@@ -89,7 +85,7 @@ pub fn init() {
 fn base(dir: &str, key: impl Hash) -> Option<PathBuf> {
     let mut hash = DefaultHasher::new();
     key.hash(&mut hash);
-    Some(root()?.join(dir).join(format!("mx-{:016x}", hash.finish())))
+    Some(crate::paths::media()?.join(dir).join(format!("mx-{:016x}", hash.finish())))
 }
 
 fn existing(base: &Path, extensions: &[&str]) -> Option<PathBuf> {

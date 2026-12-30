@@ -337,7 +337,7 @@ impl Language {
     }
 
     fn path() -> Option<PathBuf> {
-        Some(PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("MusicXPlus/language.txt"))
+        Some(crate::paths::data()?.join("language.txt"))
     }
 
     pub fn load() -> Self {

@@ -11,6 +11,7 @@ mod identity;
 mod library;
 mod media_cache;
 mod otp;
+mod paths;
 mod player;
 mod qr;
 mod queue;
