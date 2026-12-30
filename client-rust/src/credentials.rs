@@ -1,11 +1,12 @@
-use crate::auth::{Error, Session};
-use windows::{
-    Win32::{Foundation::ERROR_NOT_FOUND, Security::Credentials::*},
-    core::{HSTRING, PWSTR},
-};
+use crate::auth::Session;
+
+#[cfg_attr(windows, path = "credentials/windows.rs")]
+#[cfg_attr(target_os = "macos", path = "credentials/macos.rs")]
+mod store;
+pub use store::{clear, load, save};
 
 // A QR confirmation is provisional until the account returned by users.get
-// has been checked. Keep the previous Windows entry intact in the meantime.
+// has been checked. Keep the previous saved entry intact in the meantime.
 pub enum LoginSession {
     Empty,
     Restored { session: Session, migrated: bool },
@@ -37,7 +38,7 @@ impl LoginSession {
         }
     }
 
-    // Return true only if the verified session needs to be written to Windows.
+    // Return true only if the verified session needs to be saved.
     pub fn confirm(&mut self, user_id: u64) -> bool {
         let (session, changed) = match self {
             Self::Restored { session, migrated } => (session, *migrated),
@@ -71,69 +72,6 @@ impl LoginSession {
         } else {
             Recovery::RequestQr
         }
-    }
-}
-
-#[cfg(not(test))]
-fn target() -> HSTRING {
-    HSTRING::from("MusicX+/VKQR")
-}
-
-// Even an integration test must never touch the user's actual sign-in.
-#[cfg(test)]
-fn target() -> HSTRING {
-    HSTRING::from(format!("MusicX+/Test/{}", tests::record_id()))
-}
-
-pub fn load() -> Result<Option<Session>, Error> {
-    let mut ptr = std::ptr::null_mut();
-    // CredReadW owns both the structure and its blob until CredFree.
-    unsafe {
-        if let Err(e) = CredReadW(&target(), CRED_TYPE_GENERIC, None, &mut ptr) {
-            return if e.code() == ERROR_NOT_FOUND.to_hresult() {
-                Ok(None)
-            } else {
-                Err(Error::Invalid)
-            };
-        }
-        let cred = &*ptr;
-        let result = if cred.CredentialBlob.is_null() {
-            Err(Error::Invalid)
-        } else {
-            let blob =
-                std::slice::from_raw_parts(cred.CredentialBlob, cred.CredentialBlobSize as usize);
-            serde_json::from_slice(blob)
-                .map(Some)
-                .map_err(|_| Error::Invalid)
-        };
-        CredFree(ptr.cast());
-        result
-    }
-}
-
-pub fn save(session: &Session) -> Result<(), Error> {
-    let name = target();
-    let mut blob = serde_json::to_vec(session).map_err(|_| Error::Invalid)?;
-    if blob.len() > CRED_MAX_CREDENTIAL_BLOB_SIZE as usize {
-        return Err(Error::Invalid);
-    }
-    let cred = CREDENTIALW {
-        Type: CRED_TYPE_GENERIC,
-        TargetName: PWSTR(name.as_ptr().cast_mut()),
-        Persist: CRED_PERSIST_LOCAL_MACHINE,
-        CredentialBlobSize: blob.len() as u32,
-        CredentialBlob: blob.as_mut_ptr(),
-        ..Default::default()
-    };
-    // Both buffers outlive this synchronous call.
-    unsafe { CredWriteW(&cred, 0) }.map_err(|_| Error::Invalid)
-}
-
-pub fn clear() -> Result<(), Error> {
-    match unsafe { CredDeleteW(&target(), CRED_TYPE_GENERIC, None) } {
-        Ok(()) => Ok(()),
-        Err(e) if e.code() == ERROR_NOT_FOUND.to_hresult() => Ok(()),
-        Err(_) => Err(Error::Invalid),
     }
 }
 
@@ -226,8 +164,8 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "Uses a temporary test entry in Windows Credential Manager"]
-    fn windows_session_survives_restart() {
+    #[ignore = "Uses a temporary entry in the system credential store"]
+    fn session_survives_restart() {
         if std::env::var_os(TEST_ID).is_some() {
             let session = load().unwrap().unwrap();
             assert!(session.access_token == "verified" && session.user_id == Some(42));
@@ -235,6 +173,7 @@ mod tests {
             return;
         }
         assert!(load().unwrap().is_none());
+        save(&sample(42, "old")).unwrap();
         let mut pending = LoginSession::Pending(sample(42, "verified"));
         assert!(pending.confirm(42));
         save(pending.current().unwrap()).unwrap();
@@ -243,9 +182,10 @@ mod tests {
             .args([
                 "--ignored",
                 "--exact",
-                "credentials::tests::windows_session_survives_restart",
+                "credentials::tests::session_survives_restart",
             ])
             .output();
+        clear().unwrap();
         clear().unwrap();
         assert!(load().unwrap().is_none());
         let result = result.unwrap();

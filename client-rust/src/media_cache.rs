@@ -1,4 +1,6 @@
-use crate::library::{self, Error, Track};
+use crate::library;
+#[cfg(any(windows, test))]
+use crate::library::{Error, Track};
 use gpui::RenderImage;
 use reqwest::{Url, blocking::Client};
 use serde_json::Value;
@@ -7,17 +9,22 @@ use std::{
     hash::{DefaultHasher, Hash, Hasher},
     io::{self, Read, Write},
     path::{Path, PathBuf},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::Arc,
+};
+#[cfg(any(windows, test))]
+use std::{
+    sync::atomic::{AtomicBool, Ordering},
     time::Duration,
 };
 
+#[cfg(any(windows, test))]
 const AUDIO_TYPES: &[&str] = &["mp3", "m4a", "aac", "flac", "wav", "ogg"];
 const COVER_TYPES: &[&str] = &["jpg", "png", "webp", "bmp"];
+#[cfg(any(windows, test))]
 const MAX_FILE: u64 = 128 * 1024 * 1024;
+#[cfg(any(windows, test))]
 const MAX_MANIFEST: u64 = 1024 * 1024;
+#[cfg(any(windows, test))]
 const MAX_AUDIO_CACHE: u64 = 2 * 1024 * 1024 * 1024;
 
 #[derive(Clone, PartialEq)]
@@ -26,6 +33,11 @@ pub struct Source {
     adaptive: bool,
 }
 
+#[cfg(any(windows, test))]
+#[cfg_attr(
+    target_os = "macos",
+    expect(dead_code, reason = "No macOS audio engine yet")
+)]
 pub enum Location {
     File(PathBuf),
     Stream(Url),
@@ -74,12 +86,8 @@ pub fn sources(item: &Value) -> Vec<Source> {
     result.into_iter().map(|(_, source)| source).collect()
 }
 
-fn root() -> Option<PathBuf> {
-    Some(std::env::current_exe().ok()?.parent()?.join(".temp"))
-}
-
 pub fn init() {
-    if let Some(root) = root() {
+    if let Some(root) = crate::paths::media() {
         for dir in [".cover", ".track"] {
             let _ = fs::create_dir_all(root.join(dir));
         }
@@ -89,7 +97,11 @@ pub fn init() {
 fn base(dir: &str, key: impl Hash) -> Option<PathBuf> {
     let mut hash = DefaultHasher::new();
     key.hash(&mut hash);
-    Some(root()?.join(dir).join(format!("mx-{:016x}", hash.finish())))
+    Some(
+        crate::paths::media()?
+            .join(dir)
+            .join(format!("mx-{:016x}", hash.finish())),
+    )
 }
 
 fn existing(base: &Path, extensions: &[&str]) -> Option<PathBuf> {
@@ -146,6 +158,7 @@ fn publish(path: &Path, write: impl FnOnce(&mut File) -> io::Result<()>) -> io::
     result
 }
 
+#[cfg(any(windows, test))]
 fn audio_type(header: &[u8]) -> Option<&'static str> {
     match header {
         [b'I', b'D', b'3', ..] => Some("mp3"),
@@ -173,6 +186,7 @@ fn audio_type(header: &[u8]) -> Option<&'static str> {
     }
 }
 
+#[cfg(any(windows, test))]
 fn cached_audio(base: &Path) -> Option<PathBuf> {
     let path = existing(base, AUDIO_TYPES)?;
     let mut header = [0; 12];
@@ -187,6 +201,7 @@ fn cached_audio(base: &Path) -> Option<PathBuf> {
     None
 }
 
+#[cfg(any(windows, test))]
 fn save_audio(
     base: &Path,
     mut input: impl Read,
@@ -221,6 +236,7 @@ fn save_audio(
     Ok(path)
 }
 
+#[cfg(windows)]
 pub fn track_file(account: u64, track: &Track) -> Option<PathBuf> {
     cached_audio(&base(".track", (account, track.key()?))?)
 }
@@ -235,6 +251,7 @@ pub fn cacheable(response: &reqwest::blocking::Response) -> bool {
         .any(|directive| directive.trim().eq_ignore_ascii_case("no-store"))
 }
 
+#[cfg(any(windows, test))]
 fn manifest_type(prefix: &[u8]) -> Option<&'static str> {
     let text = prefix
         .strip_prefix(b"\xef\xbb\xbf")
@@ -251,6 +268,7 @@ fn manifest_type(prefix: &[u8]) -> Option<&'static str> {
     }
 }
 
+#[cfg(any(windows, test))]
 pub fn open(
     client: &Client,
     account: u64,
@@ -348,6 +366,7 @@ pub fn open(
 }
 
 // Only evict cache files created by this app. Never touch other files in .temp.
+#[cfg(any(windows, test))]
 fn trim(dir: &Path, keep: &Path, limit: u64) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;

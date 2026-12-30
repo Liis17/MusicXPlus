@@ -1,4 +1,4 @@
-use crate::{library::Track, media_cache::Location};
+use crate::{library::Track, media_cache::Location, player::Action};
 use async_channel::Sender;
 use std::path::Path;
 use windows::{
@@ -19,19 +19,6 @@ use windows::{
     },
     core::{HSTRING, Result},
 };
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Action {
-    Play,
-    Pause,
-    Toggle,
-    Stop,
-    Previous,
-    Next,
-    Seek(f64),
-    Shuffle(bool),
-    Volume(f64),
-}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Event {
