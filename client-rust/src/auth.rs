@@ -88,8 +88,12 @@ fn qr_credentials(id: Option<String>, secret: Option<String>) -> Result<(String,
 impl Auth {
     pub fn new() -> Result<Self, Error> {
         let (client_id, client_secret) = qr_credentials(
-            std::env::var("MUSICX_QR_CLIENT_ID").ok(),
-            std::env::var("MUSICX_QR_CLIENT_SECRET").ok(),
+            std::env::var("MUSICX_QR_CLIENT_ID")
+                .ok()
+                .or(option_env!("MUSICX_QR_CLIENT_ID").map(String::from)),
+            std::env::var("MUSICX_QR_CLIENT_SECRET")
+                .ok()
+                .or(option_env!("MUSICX_QR_CLIENT_SECRET").map(String::from)),
         )?;
         let client = Client::builder()
             .timeout(Duration::from_secs(15))
@@ -394,6 +398,13 @@ mod tests {
             ));
         }
         assert!(qr_credentials(Some("42".into()), Some("sample".into())).is_ok());
+    }
+
+    #[test]
+    #[ignore = "Requires network access and the VK keys, does not use an account"]
+    fn vk_issues_a_qr_code_anonymously() {
+        let qr = Auth::new().unwrap().start_qr(false).unwrap();
+        assert!(qr.url.starts_with("https://"));
     }
 
     #[test]
