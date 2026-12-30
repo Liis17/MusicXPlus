@@ -586,8 +586,9 @@ impl Login {
                 self.attempt_source(Failure::Windows(code), cx)
             }
             Event::DeviceChanged => {
-                let affected = p.file.is_some() || p.phase == Phase::Loading;
-                if !p.engine.as_mut().is_some_and(Engine::close_graph) || !affected {
+                let closed = p.engine.as_mut().is_some_and(Engine::close_graph);
+                // A load in progress may already have built a graph for the old device.
+                if p.phase != Phase::Loading && !(closed && p.file.is_some()) {
                     return;
                 }
                 self.reopen(cx);
