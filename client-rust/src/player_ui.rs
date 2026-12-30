@@ -71,10 +71,10 @@ impl TrackSlide {
             return;
         }
         let old = std::mem::replace(&mut self.shown, track.cloned());
-        // Move the way the listener skips: right for next, left for previous.
+        // The next track enters from the right, the previous one from the left.
         self.old = animated.then_some((old, self.entry.value));
         self.entry
-            .begin(if backwards { 1. } else { -1. }, 0., animated);
+            .begin(if backwards { -1. } else { 1. }, 0., animated);
     }
 
     pub(super) fn advance(&mut self, now: Instant) -> bool {
@@ -723,7 +723,7 @@ mod tests {
         let mut slide = TrackSlide::default();
         let mut first = track(1);
         slide.follow(Some(&first), false, true);
-        assert_eq!(slide.offset(), -1.);
+        assert_eq!(slide.offset(), 1.);
         assert!(!slide.advance(Instant::now() + Duration::from_secs(1)));
         assert!(slide.leaving().is_none() && slide.offset() == 0.);
 
@@ -732,7 +732,7 @@ mod tests {
         assert!(!slide.moving());
 
         slide.follow(Some(&track(2)), true, true);
-        assert_eq!(slide.offset(), 1.);
+        assert_eq!(slide.offset(), -1.);
         let (old, offset) = slide.leaving().unwrap();
         assert!(old.as_ref().unwrap().id == Some(1) && offset == 0.);
     }
@@ -744,7 +744,7 @@ mod tests {
         let start = slide.entry.start.unwrap().0;
         assert!(slide.advance(start + Duration::from_millis(80)));
         let visible = slide.offset();
-        assert!(visible < 0. && visible > -1.);
+        assert!(visible > 0. && visible < 1.);
         slide.follow(Some(&track(2)), false, true);
         assert_eq!(slide.leaving().unwrap().1, visible);
         assert!(!slide.advance(Instant::now() + Duration::from_secs(1)));
