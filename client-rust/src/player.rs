@@ -57,7 +57,7 @@ pub struct Player {
     pub volume: f64,
     pub unmuted: f64,
     want_play: bool,
-    origin: PlayFrom,
+    pub origin: PlayFrom,
     engine: Option<Engine>,
     events: Option<Task<()>>,
     clock: Option<Task<()>>,

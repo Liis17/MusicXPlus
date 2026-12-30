@@ -94,6 +94,7 @@ pub struct Desktop {
     pub covers: crate::covers::Covers,
     pub player: crate::player::Player,
     sliders: player_ui::Sliders,
+    track_slide: player_ui::TrackSlide,
     nav: Navigation,
     catalog: catalog::Catalog,
     restriction: Option<restriction::Dialog>,
@@ -147,6 +148,7 @@ impl Desktop {
     pub fn reset(&mut self) {
         self.player = Default::default();
         self.sliders = Default::default();
+        self.track_slide = Default::default();
         self.nav = Navigation::default();
         self.catalog = Default::default();
         self.restriction = None;
@@ -279,6 +281,11 @@ impl Desktop {
         moving |= self.collapse.advance(now, 0.21);
         moving |= self.nav.page_entry.advance(now, 0.18);
         moving |= self.nav.tab_entry.advance(now, 0.16);
+        let backwards = self.player.origin == crate::player::PlayFrom::Previous;
+        let animated = self.animations();
+        self.track_slide
+            .follow(self.player.queue.current(), backwards, animated);
+        moving |= self.track_slide.advance(now);
         if moving {
             window.request_animation_frame();
         }
