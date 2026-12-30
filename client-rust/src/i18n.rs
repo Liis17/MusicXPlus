@@ -7,6 +7,10 @@ pub enum Language {
     English,
 }
 
+#[cfg_attr(
+    target_os = "macos",
+    allow(dead_code, reason = "Some settings exist only on Windows")
+)]
 pub struct Strings {
     pub title: &'static str,
     pub qr_hint: &'static str,
@@ -23,6 +27,7 @@ pub struct Strings {
     pub code_title: &'static str,
     pub code_hint: &'static str,
     pub code_submit: &'static str,
+    pub code_confirming: &'static str,
     pub code_error: &'static str,
     pub preparing: &'static str,
     pub media: &'static str,
@@ -56,8 +61,11 @@ pub struct Strings {
     pub track_unavailable: &'static str,
     pub dismiss: &'static str,
     pub track_load_error: &'static str,
+    #[cfg(windows)]
     pub track_format_error: &'static str,
     pub track_timeout: &'static str,
+    #[cfg(target_os = "macos")]
+    pub no_engine: &'static str,
     pub device_error: &'static str,
     pub shuffle: &'static str,
     pub profile: &'static str,
@@ -107,10 +115,18 @@ pub struct Strings {
     pub start_tray: &'static str,
     pub normalize: &'static str,
     pub normalize_hint: &'static str,
-    pub tray: &'static str,
-    pub tray_hint: &'static str,
-    pub tray_restore: &'static str,
-    pub tray_close: &'static str,
+    #[cfg(target_os = "macos")]
+    pub hide_app: &'static str,
+    #[cfg(target_os = "macos")]
+    pub quit_app: &'static str,
+    #[cfg(target_os = "macos")]
+    pub window_menu: &'static str,
+    #[cfg(target_os = "macos")]
+    pub minimize: &'static str,
+    pub hide_on_close: &'static str,
+    pub hide_on_close_hint: &'static str,
+    pub show_window: &'static str,
+    pub close_window: &'static str,
     pub on: &'static str,
     pub off: &'static str,
     pub session_save_error: &'static str,
@@ -119,6 +135,14 @@ pub struct Strings {
     pub storage_error: &'static str,
     pub page_error: &'static str,
     pub notice: &'static str,
+}
+
+const fn platform_text(windows: &'static str, macos: &'static str) -> &'static str {
+    if cfg!(target_os = "macos") {
+        macos
+    } else {
+        windows
+    }
 }
 
 const RU: Strings = Strings {
@@ -137,6 +161,7 @@ const RU: Strings = Strings {
     code_title: "Введите код подтверждения",
     code_hint: "Введите код из приложения VK на телефоне.",
     code_submit: "Подтвердить",
+    code_confirming: "Подтверждаем вход…",
     code_error: "Неверный код. Попробуйте ещё раз.",
     preparing: "Подготовка",
     media: "Загружаем профиль, фотографию и треки…",
@@ -170,8 +195,11 @@ const RU: Strings = Strings {
     track_unavailable: "Трек недоступен",
     dismiss: "Понятно",
     track_load_error: "Ошибка загрузки трека",
+    #[cfg(windows)]
     track_format_error: "Формат не поддерживается",
     track_timeout: "Время загрузки истекло",
+    #[cfg(target_os = "macos")]
+    no_engine: "Звук пока недоступен",
     device_error: "Ошибка воспроизведения",
     shuffle: "Перемешать",
     profile: "Профиль",
@@ -221,15 +249,38 @@ const RU: Strings = Strings {
     start_tray: "В трее",
     normalize: "Нормализация громкости",
     normalize_hint: "Выравнивает громкость треков. Если выключено, каждый трек звучит так, как задумано при мастеринге.",
-    tray: "Продолжать воспроизведение после закрытия окна",
-    tray_hint: "MusicX+ сворачивается в системный трей. Выйти можно через меню трея или по Ctrl+Q.",
-    tray_restore: "Развернуть",
-    tray_close: "Закрыть",
+    #[cfg(target_os = "macos")]
+    hide_app: "Скрыть MusicX+",
+    #[cfg(target_os = "macos")]
+    quit_app: "Завершить MusicX+",
+    #[cfg(target_os = "macos")]
+    window_menu: "Окно",
+    #[cfg(target_os = "macos")]
+    minimize: "Свернуть",
+    hide_on_close: platform_text(
+        "Продолжать воспроизведение после закрытия окна",
+        "Скрывать при закрытии окна",
+    ),
+    hide_on_close_hint: platform_text(
+        "MusicX+ сворачивается в системный трей. Выйти можно через меню трея или по Ctrl+Q.",
+        "⌘Q завершает MusicX+",
+    ),
+    show_window: platform_text("Развернуть", "Показать MusicX+"),
+    close_window: "Закрыть",
     on: "Вкл.",
     off: "Откл.",
-    session_save_error: "Windows не сохранила сессию. При следующем запуске может понадобиться повторный вход.",
-    session_read_error: "Не удалось прочитать сессию из хранилища Windows. Повторите попытку или войдите заново.",
-    session_clear_error: "Windows не удалось удалить сохранённую сессию. Повторите выход.",
+    session_save_error: platform_text(
+        "Windows не сохранила сессию. При следующем запуске может понадобиться повторный вход.",
+        "Не удалось сохранить сессию в Связке ключей. При следующем запуске может понадобиться повторный вход.",
+    ),
+    session_read_error: platform_text(
+        "Не удалось прочитать сессию из хранилища Windows. Повторите попытку или войдите заново.",
+        "Не удалось прочитать сессию из Связки ключей. Повторите попытку или войдите заново.",
+    ),
+    session_clear_error: platform_text(
+        "Windows не удалось удалить сохранённую сессию. Повторите выход.",
+        "Не удалось удалить сессию из Связки ключей. Повторите выход.",
+    ),
     storage_error: "Не удалось сохранить изменения на диске.",
     page_error: "Не удалось загрузить следующую страницу.",
     notice: "Music X и MusicX+ не связаны с компанией VK и не одобрены ею.",
@@ -251,6 +302,7 @@ const EN: Strings = Strings {
     code_title: "Enter the confirmation code",
     code_hint: "Enter the code from the VK app on your phone.",
     code_submit: "Confirm",
+    code_confirming: "Confirming the sign-in…",
     code_error: "Wrong code. Try again.",
     preparing: "Getting ready",
     media: "Loading your profile, photo and tracks…",
@@ -284,8 +336,11 @@ const EN: Strings = Strings {
     track_unavailable: "Track unavailable",
     dismiss: "Got it",
     track_load_error: "Couldn’t load track",
+    #[cfg(windows)]
     track_format_error: "Unsupported format",
     track_timeout: "Playback timed out",
+    #[cfg(target_os = "macos")]
+    no_engine: "Audio unavailable",
     device_error: "Playback error",
     shuffle: "Shuffle",
     profile: "Profile",
@@ -335,15 +390,38 @@ const EN: Strings = Strings {
     start_tray: "In the tray",
     normalize: "Volume normalization",
     normalize_hint: "Evens out the volume of tracks. When off, each track sounds as it was mastered.",
-    tray: "Keep playing after the window is closed",
-    tray_hint: "MusicX+ goes to the system tray. Quit from the tray menu or with Ctrl+Q.",
-    tray_restore: "Restore",
-    tray_close: "Close",
+    #[cfg(target_os = "macos")]
+    hide_app: "Hide MusicX+",
+    #[cfg(target_os = "macos")]
+    quit_app: "Quit MusicX+",
+    #[cfg(target_os = "macos")]
+    window_menu: "Window",
+    #[cfg(target_os = "macos")]
+    minimize: "Minimize",
+    hide_on_close: platform_text(
+        "Keep playing after the window is closed",
+        "Hide when closing the window",
+    ),
+    hide_on_close_hint: platform_text(
+        "MusicX+ goes to the system tray. Quit from the tray menu or with Ctrl+Q.",
+        "⌘Q quits MusicX+",
+    ),
+    show_window: platform_text("Restore", "Show MusicX+"),
+    close_window: "Close",
     on: "On",
     off: "Off",
-    session_save_error: "Windows could not save the session. You may need to sign in again on restart.",
-    session_read_error: "Could not read the session from Windows. Try again or sign in again.",
-    session_clear_error: "Could not remove the saved session from Windows. Try signing out again.",
+    session_save_error: platform_text(
+        "Windows could not save the session. You may need to sign in again on restart.",
+        "Could not save the session to Keychain. You may need to sign in again on restart.",
+    ),
+    session_read_error: platform_text(
+        "Could not read the session from Windows. Try again or sign in again.",
+        "Could not read the session from Keychain. Try again or sign in again.",
+    ),
+    session_clear_error: platform_text(
+        "Could not remove the saved session from Windows. Try signing out again.",
+        "Could not remove the session from Keychain. Try signing out again.",
+    ),
     storage_error: "Could not save changes to disk.",
     page_error: "Could not load the next page.",
     notice: "Music X and MusicX+ are not affiliated with or endorsed by VK.",
@@ -379,7 +457,7 @@ impl Language {
     }
 
     fn path() -> Option<PathBuf> {
-        Some(PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("MusicXPlus/language.txt"))
+        Some(crate::paths::data()?.join("language.txt"))
     }
 
     pub fn load() -> Self {

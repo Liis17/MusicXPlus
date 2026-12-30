@@ -6,6 +6,9 @@ fn main() {
             println!("cargo:rustc-env={line}");
         }
     }
+    if std::env::var_os("CARGO_CFG_WINDOWS").is_none() {
+        return;
+    }
     println!("cargo:rerun-if-changed=musicx.rc");
     println!("cargo:rerun-if-changed=musicx.ico");
     embed_resource::compile("musicx.rc", embed_resource::NONE)

@@ -23,7 +23,11 @@ fn playback_error(t: Theme, s: &Strings, failure: Failure) -> gpui::AnyElement {
             return t.label(s.music_denied);
         }
         Failure::Request(_) => return t.label(s.track_load_error),
+        #[cfg(target_os = "macos")]
+        Failure::NoEngine => return t.label(s.no_engine),
+        #[cfg(windows)]
         Failure::Windows(0) => return t.label(s.device_error),
+        #[cfg(windows)]
         Failure::Windows(hr) => {
             let label = if hr as u32 == 0xc00d36c4 {
                 s.track_format_error
@@ -199,6 +203,7 @@ impl Login {
         }
     }
 
+    #[cfg(windows)]
     pub fn play_first(&mut self, cx: &mut Context<Self>) {
         self.start_list(None, cx);
     }
@@ -412,6 +417,7 @@ impl Desktop {
             || self
                 .current_list(lib)
                 .is_some_and(|(list, _)| list.iter().any(|track| !track.restricted));
+        let can_play = cfg!(windows) && available;
         let shuffled = q.shuffled;
         let face = if t.stage { t.accent } else { t.ink };
         div()
@@ -453,12 +459,12 @@ impl Desktop {
                     }))
                     .bg(face)
                     .text_color(rgb(if t.dark { 0x101010 } else { 0xffffff }))
-                    .when(available, |d| {
+                    .when(can_play, |d| {
                         d.cursor_pointer()
                             .hover(move |d| d.bg(face.opacity(0.88)))
                             .on_click(cx.listener(|a, _, _, cx| a.control(Action::Toggle, cx)))
                     })
-                    .when(!available, |d| d.opacity(0.4))
+                    .when(!can_play, |d| d.opacity(0.4))
                     .child(match (t.stage, p.playing()) {
                         (true, true) => icon("\u{e769}", 27.),
                         (true, false) => icon("\u{e768}", 27.),

@@ -1,18 +1,25 @@
-#![windows_subsystem = "windows"]
+#![cfg_attr(windows, windows_subsystem = "windows")]
 
+#[cfg(windows)]
 mod audio;
 mod auth;
+#[cfg(windows)]
 mod autostart;
 mod cache;
 mod covers;
 mod credentials;
 mod desktop;
 mod i18n;
+#[cfg(windows)]
 mod identity;
 mod library;
+#[cfg(windows)]
 mod loudness;
+#[cfg(target_os = "macos")]
+mod macos;
 mod media_cache;
 mod otp;
+mod paths;
 mod player;
 mod qr;
 mod queue;
@@ -20,7 +27,10 @@ mod renewal;
 mod scramble;
 mod scroll;
 mod search;
+#[cfg(windows)]
 mod tray;
+#[cfg(target_os = "macos")]
+use macos::titlebar;
 
 use credentials::{LoginSession, Recovery};
 use i18n::Language;
@@ -28,12 +38,14 @@ use i18n::Language;
 gpui::actions!(musicx, [Quit, Submit]);
 
 use gpui::{
-    App, Context, FontWeight, TitlebarOptions, Window, WindowAppearance,
-    WindowBackgroundAppearance, WindowControlArea, WindowOptions, div, prelude::*, px, rgb, rgba,
-    size,
+    App, Context, FontWeight, TitlebarOptions, Window, WindowAppearance, WindowOptions, div,
+    prelude::*, px, rgb, rgba, size,
 };
+#[cfg(windows)]
+use gpui::{WindowBackgroundAppearance, WindowControlArea};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
+#[cfg(windows)]
 use windows::{
     Foundation::TypedEventHandler,
     UI::ViewManagement::{UIColorType, UISettings},
@@ -45,6 +57,7 @@ struct Login {
     language: Language,
     scramble: Option<scramble::Scramble>,
     theme_changed: Option<Instant>,
+    #[cfg(windows)]
     colors: Option<UISettings>,
     state: State,
     session: LoginSession,
@@ -64,9 +77,8 @@ enum State {
     Otp {
         auth: Arc<auth::Auth>,
         qr: auth::Qr,
-        image: Arc<gpui::RenderImage>,
         expires: Instant,
-        code: otp::Code,
+        code: Box<otp::Code>,
         error: bool,
         submitting: bool,
     },
@@ -77,6 +89,7 @@ enum State {
     SessionClearError,
 }
 
+#[cfg(windows)]
 fn system_colors(cx: &mut Context<Login>) -> Option<UISettings> {
     let settings = UISettings::new().ok()?;
     let (tx, rx) = async_channel::bounded(1);
@@ -106,9 +119,15 @@ fn system_colors(cx: &mut Context<Login>) -> Option<UISettings> {
 static LOGO: LazyLock<Option<Arc<gpui::RenderImage>>> =
     LazyLock::new(|| library::decode_image(include_bytes!("../musicx.ico"), 128));
 
+#[cfg(windows)]
+const UI_FONT: &str = "Segoe UI";
+#[cfg(target_os = "macos")]
+const UI_FONT: &str = ".SystemUIFont";
+
 const DESKTOP_TITLE_HEIGHT: f32 = 44.;
 const ACCOUNT_WIDTH: f32 = 46.;
 
+#[cfg(windows)]
 fn titlebar(
     window: &Window,
     dark: bool,
@@ -405,33 +424,52 @@ impl Login {
             };
             let expires = Instant::now() + Duration::from_secs(qr.expires_in.max(30));
             let _ = view.update(cx, |this, cx| {
-                this.start_poll(auth, qr, image, expires, cx);
+                this.state = State::Qr { image };
+                this.start_poll(auth, qr, expires, false, cx);
             });
         }));
         cx.notify();
     }
 
+    // Leaves the state alone: an accepted code keeps its screen until VK confirms the sign-in.
     fn start_poll(
         &mut self,
         auth: Arc<auth::Auth>,
         qr: auth::Qr,
-        image: Arc<gpui::RenderImage>,
         expires: Instant,
+        code_accepted: bool,
         cx: &mut Context<Self>,
     ) {
-        self.task = None;
-        self.state = State::Qr {
-            image: image.clone(),
-        };
         self.task = Some(cx.spawn(async move |view, cx| {
             let mut failures = 0;
+            let mut wait = !code_accepted;
             loop {
-                smol::unblock(|| std::thread::sleep(Duration::from_secs(2))).await;
+                if wait {
+                    smol::unblock(|| std::thread::sleep(Duration::from_secs(2))).await;
+                }
+                wait = true;
                 let poll_auth = auth.clone();
                 let poll_qr = qr.clone();
                 let poll = smol::unblock(move || poll_auth.poll(&poll_qr)).await;
                 match poll {
-                    Ok(auth::Poll::Waiting) => {
+                    Ok(auth::Poll::Scanned) if !code_accepted => {
+                        let state_auth = auth.clone();
+                        let state_qr = qr.clone();
+                        let _ = view.update(cx, |this, cx| {
+                            this.state = State::Otp {
+                                auth: state_auth,
+                                qr: state_qr,
+                                expires,
+                                code: Box::default(),
+                                error: false,
+                                submitting: false,
+                            };
+                            cx.notify();
+                        });
+                        break;
+                    }
+                    // VK may still report the scan right after accepting the code.
+                    Ok(auth::Poll::Waiting | auth::Poll::Scanned) => {
                         failures = 0;
                         if Instant::now() >= expires {
                             let _ = view.update(cx, |this, cx| {
@@ -440,24 +478,6 @@ impl Login {
                             });
                             break;
                         }
-                    }
-                    Ok(auth::Poll::Scanned) => {
-                        let state_auth = auth.clone();
-                        let state_qr = qr.clone();
-                        let state_image = image.clone();
-                        let _ = view.update(cx, |this, cx| {
-                            this.state = State::Otp {
-                                auth: state_auth,
-                                qr: state_qr,
-                                image: state_image,
-                                expires,
-                                code: otp::Code::default(),
-                                error: false,
-                                submitting: false,
-                            };
-                            cx.notify();
-                        });
-                        break;
                     }
                     Ok(auth::Poll::Expired) => {
                         let _ = view.update(cx, |this, cx| {
@@ -498,11 +518,10 @@ impl Login {
             self.search_vk(cx);
             return;
         }
-        let (auth, qr, image, expires, code) = match &mut self.state {
+        let (auth, qr, expires, code) = match &mut self.state {
             State::Otp {
                 auth,
                 qr,
-                image,
                 expires,
                 code,
                 error,
@@ -514,7 +533,7 @@ impl Login {
                 let Some(value) = code.value() else { return };
                 *submitting = true;
                 *error = false;
-                (auth.clone(), qr.clone(), image.clone(), *expires, value)
+                (auth.clone(), qr.clone(), *expires, value)
             }
             _ => return,
         };
@@ -525,7 +544,7 @@ impl Login {
             match accepted {
                 Ok(true) => {
                     let _ = view.update(cx, |this, cx| {
-                        this.start_poll(auth, qr, image, expires, cx);
+                        this.start_poll(auth, qr, expires, true, cx);
                     });
                 }
                 _ => {
@@ -537,7 +556,7 @@ impl Login {
                             ..
                         } = &mut this.state
                         {
-                            *code = otp::Code::default();
+                            code.clear();
                             *error = true;
                             *submitting = false;
                         }
@@ -590,17 +609,17 @@ impl Login {
                 && !self.desktop.editing_search()
             {
                 if !event.is_held {
-                    self.control(audio::Action::Toggle, cx);
+                    self.control(player::Action::Toggle, cx);
                 }
                 return;
             }
             if window.is_fullscreen() {
                 let player = &self.desktop.player;
                 let command = match key {
-                    "left" => audio::Action::Seek(player.position - 5.),
-                    "right" => audio::Action::Seek(player.position + 5.),
-                    "up" => audio::Action::Volume(player.volume + 0.05),
-                    "down" => audio::Action::Volume(player.volume - 0.05),
+                    "left" => player::Action::Seek(player.position - 5.),
+                    "right" => player::Action::Seek(player.position + 5.),
+                    "up" => player::Action::Volume(player.volume + 0.05),
+                    "down" => player::Action::Volume(player.volume - 0.05),
                     _ => return,
                 };
                 self.control(command, cx);
@@ -619,7 +638,11 @@ impl Login {
             return;
         };
         let key = &event.keystroke;
-        if *submitting || key.modifiers.control || key.modifiers.alt {
+        if *submitting
+            || key.modifiers.control
+            || key.modifiers.alt
+            || (cfg!(target_os = "macos") && key.modifiers.platform)
+        {
             return;
         }
         if code.edit(&key.key, key.key_char.as_deref()) {
@@ -639,17 +662,22 @@ impl Login {
     ) -> gpui::Div {
         let text = self.language.strings();
         let animated = |label| scramble::label(label, frame);
-        let shade = if dark {
-            UIColorType::AccentLight2
-        } else {
-            UIColorType::AccentDark1
+        let fallback = || rgb(if dark { 0x82ccff } else { 0x005fb8 });
+        #[cfg(target_os = "macos")]
+        let accent = fallback();
+        #[cfg(windows)]
+        let accent = {
+            let shade = if dark {
+                UIColorType::AccentLight2
+            } else {
+                UIColorType::AccentDark1
+            };
+            self.colors
+                .as_ref()
+                .and_then(|settings| settings.GetColorValue(shade).ok())
+                .map(|c| rgb(u32::from_be_bytes([0, c.R, c.G, c.B])))
+                .unwrap_or_else(fallback)
         };
-        let accent = self
-            .colors
-            .as_ref()
-            .and_then(|settings| settings.GetColorValue(shade).ok())
-            .map(|c| rgb(u32::from_be_bytes([0, c.R, c.G, c.B])))
-            .unwrap_or_else(|| rgb(if dark { 0x82ccff } else { 0x005fb8 }));
         let secondary = rgb(if dark { 0xc7c7c7 } else { 0x565656 });
         let surface = rgba(if dark { 0xffffff0e } else { 0xffffffb0 });
         let link = |label: &'static str| {
@@ -698,6 +726,9 @@ impl Login {
             State::QrError => text.qr_error,
             State::QrNotConfigured => text.qr_not_configured,
             State::Otp { error: true, .. } => text.code_error,
+            State::Otp {
+                submitting: true, ..
+            } => text.code_confirming,
             State::Otp { .. } => text.code_hint,
             State::SessionReadError => text.session_read_error,
             State::SessionClearError => text.session_clear_error,
@@ -922,7 +953,7 @@ impl Login {
             .flex_col()
             .items_center()
             .justify_center()
-            .font_family("Segoe UI")
+            .font_family(UI_FONT)
             .text_size(px(14.))
             .line_height(px(20.))
             .text_color(rgb(if dark { 0xffffff } else { 0x191919 }))
@@ -934,7 +965,7 @@ impl Login {
                     .mt(px(20.))
                     .child(link(text.switch_to).id("language").on_click(cx.listener(
                         |this, _, _, cx| {
-                            this.switch_language();
+                            this.switch_language(cx);
                             cx.notify();
                         },
                     ))),
@@ -963,6 +994,12 @@ impl Render for Login {
         if matches!(self.state, State::SignedIn(_)) {
             self.desktop.animate(window);
         }
+        let animated = self.desktop.animations();
+        if let State::Otp { code, .. } = &mut self.state
+            && code.animate(Instant::now(), animated)
+        {
+            window.request_animation_frame();
+        }
         let frame = self.scramble.as_ref().and_then(scramble::Scramble::frame);
         if frame.is_some() || matches!(self.state, State::Preparing(_) | State::LoadingQr(_)) {
             window.request_animation_frame();
@@ -975,6 +1012,12 @@ impl Render for Login {
             .key_context("Login")
             .on_key_down(cx.listener(Self::key))
             .on_action(cx.listener(|this, _: &Submit, _, cx| this.submit_code(cx)));
+        #[cfg(target_os = "macos")]
+        {
+            root = root
+                .bg(rgb(if dark { 0x202022 } else { 0xf3f3f5 }))
+                .on_action(|_: &macos::Minimize, window, _| window.minimize_window());
+        }
         if let Some(start) = self.theme_changed {
             let t = start.elapsed().as_secs_f32() / 0.55;
             if t < 1. {
@@ -1047,32 +1090,50 @@ impl Render for Login {
 
 fn main() {
     media_cache::init();
-    gpui_platform::application().run(|cx: &mut App| {
+    let app = gpui_platform::application();
+    #[cfg(target_os = "macos")]
+    app.on_reopen(macos::show);
+    app.run(|cx: &mut App| {
+        #[cfg(windows)]
         identity::register(cx);
         cx.on_action(|_: &Quit, cx| cx.quit());
         cx.bind_keys([
+            #[cfg(windows)]
             gpui::KeyBinding::new("ctrl-q", Quit, None),
+            #[cfg(target_os = "macos")]
+            gpui::KeyBinding::new("cmd-q", Quit, None),
             gpui::KeyBinding::new("enter", Submit, Some("Login")),
         ]);
         let desktop = desktop::Desktop::load();
+        #[cfg(windows)]
         let in_tray = autostart::starts_in_tray();
         cx.open_window(
             WindowOptions {
                 titlebar: Some(TitlebarOptions {
                     title: Some("MusicX+".into()),
                     appears_transparent: true,
-                    ..Default::default()
+                    #[cfg(target_os = "macos")]
+                    traffic_light_position: Some(gpui::point(px(14.), px(15.))),
+                    #[cfg(windows)]
+                    traffic_light_position: None,
                 }),
+                #[cfg(target_os = "macos")]
+                app_owns_titlebar_drag: true,
                 window_bounds: Some(desktop.window_bounds(cx)),
                 window_min_size: Some(size(px(420.), px(630.))),
+                #[cfg(windows)]
                 window_background: WindowBackgroundAppearance::MicaBackdrop,
+                #[cfg(windows)]
                 show: !in_tray,
+                #[cfg(windows)]
                 focus: !in_tray,
                 ..Default::default()
             },
             move |window, cx| {
                 let language = Language::load();
+                #[cfg(windows)]
                 tray::install(window, language);
+                #[cfg(windows)]
                 if in_tray {
                     let (show, shown) = async_channel::bounded(1);
                     if !tray::start_hidden(window, show.clone()) {
@@ -1086,6 +1147,8 @@ fn main() {
                         })
                         .detach();
                 }
+                #[cfg(target_os = "macos")]
+                macos::install(window, language, cx);
                 let view = cx.new(|cx| {
                     cx.observe_window_appearance(window, |view: &mut Login, _, cx| {
                         view.theme_changed = view.desktop.animations().then(Instant::now);
@@ -1094,9 +1157,11 @@ fn main() {
                     .detach();
                     cx.observe_window_bounds(window, |view, window, cx| {
                         // A hidden window does not report its real size and state.
-                        if !tray::hidden(window) {
-                            view.remember_window(window.window_bounds(), cx);
+                        #[cfg(windows)]
+                        if tray::hidden(window) {
+                            return;
                         }
+                        view.remember_window(window.window_bounds(), cx);
                     })
                     .detach();
                     cx.on_release(|view, _| view.desktop.flush_prefs()).detach();
@@ -1108,6 +1173,7 @@ fn main() {
                         language,
                         scramble: None,
                         theme_changed: None,
+                        #[cfg(windows)]
                         colors: system_colors(cx),
                         state: State::LoadingQr(Instant::now()),
                         session: LoginSession::Empty,

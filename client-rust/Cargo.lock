@@ -2860,7 +2860,7 @@ dependencies = [
 
 [[package]]
 name = "musicxplus"
-version = "0.3.0"
+version = "0.4.1"
 dependencies = [
  "async-channel",
  "ebur128",
@@ -2874,6 +2874,8 @@ dependencies = [
  "raw-window-handle",
  "reqwest",
  "rusqlite",
+ "security-framework",
+ "security-framework-sys",
  "serde",
  "serde_json",
  "smol",
