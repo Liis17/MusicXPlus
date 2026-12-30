@@ -1,5 +1,6 @@
-#![windows_subsystem = "windows"]
+#![cfg_attr(windows, windows_subsystem = "windows")]
 
+#[cfg(windows)]
 mod audio;
 mod auth;
 mod cache;
@@ -7,8 +8,11 @@ mod covers;
 mod credentials;
 mod desktop;
 mod i18n;
+#[cfg(windows)]
 mod identity;
 mod library;
+#[cfg(target_os = "macos")]
+mod macos;
 mod media_cache;
 mod otp;
 mod paths;
@@ -19,7 +23,10 @@ mod renewal;
 mod scramble;
 mod scroll;
 mod search;
+#[cfg(windows)]
 mod tray;
+#[cfg(target_os = "macos")]
+use macos::titlebar;
 
 use credentials::{LoginSession, Recovery};
 use i18n::Language;
@@ -27,12 +34,14 @@ use i18n::Language;
 gpui::actions!(musicx, [Quit, Submit]);
 
 use gpui::{
-    App, Context, FontWeight, TitlebarOptions, Window, WindowAppearance,
-    WindowBackgroundAppearance, WindowControlArea, WindowOptions, div, prelude::*, px, rgb, rgba,
-    size,
+    App, Context, FontWeight, TitlebarOptions, Window, WindowAppearance, WindowOptions, div,
+    prelude::*, px, rgb, rgba, size,
 };
+#[cfg(windows)]
+use gpui::{WindowBackgroundAppearance, WindowControlArea};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
+#[cfg(windows)]
 use windows::{
     Foundation::TypedEventHandler,
     UI::ViewManagement::{UIColorType, UISettings},
@@ -44,6 +53,7 @@ struct Login {
     language: Language,
     scramble: Option<scramble::Scramble>,
     theme_changed: Option<Instant>,
+    #[cfg(windows)]
     colors: Option<UISettings>,
     state: State,
     session: LoginSession,
@@ -76,6 +86,7 @@ enum State {
     SessionClearError,
 }
 
+#[cfg(windows)]
 fn system_colors(cx: &mut Context<Login>) -> Option<UISettings> {
     let settings = UISettings::new().ok()?;
     let (tx, rx) = async_channel::bounded(1);
@@ -105,9 +116,15 @@ fn system_colors(cx: &mut Context<Login>) -> Option<UISettings> {
 static LOGO: LazyLock<Option<Arc<gpui::RenderImage>>> =
     LazyLock::new(|| library::decode_image(include_bytes!("../musicx.ico"), 128));
 
+#[cfg(windows)]
+const UI_FONT: &str = "Segoe UI";
+#[cfg(target_os = "macos")]
+const UI_FONT: &str = ".SystemUIFont";
+
 const DESKTOP_TITLE_HEIGHT: f32 = 44.;
 const ACCOUNT_WIDTH: f32 = 46.;
 
+#[cfg(windows)]
 fn titlebar(
     window: &Window,
     dark: bool,
@@ -574,17 +591,17 @@ impl Login {
                 && !self.desktop.editing_search()
             {
                 if !event.is_held {
-                    self.control(audio::Action::Toggle, cx);
+                    self.control(player::Action::Toggle, cx);
                 }
                 return;
             }
             if window.is_fullscreen() {
                 let player = &self.desktop.player;
                 let command = match key {
-                    "left" => audio::Action::Seek(player.position - 5.),
-                    "right" => audio::Action::Seek(player.position + 5.),
-                    "up" => audio::Action::Volume(player.volume + 0.05),
-                    "down" => audio::Action::Volume(player.volume - 0.05),
+                    "left" => player::Action::Seek(player.position - 5.),
+                    "right" => player::Action::Seek(player.position + 5.),
+                    "up" => player::Action::Volume(player.volume + 0.05),
+                    "down" => player::Action::Volume(player.volume - 0.05),
                     _ => return,
                 };
                 self.control(command, cx);
@@ -603,7 +620,11 @@ impl Login {
             return;
         };
         let key = &event.keystroke;
-        if *submitting || key.modifiers.control || key.modifiers.alt {
+        if *submitting
+            || key.modifiers.control
+            || key.modifiers.alt
+            || (cfg!(target_os = "macos") && key.modifiers.platform)
+        {
             return;
         }
         if code.edit(&key.key, key.key_char.as_deref()) {
@@ -623,17 +644,22 @@ impl Login {
     ) -> gpui::Div {
         let text = self.language.strings();
         let animated = |label| scramble::label(label, frame);
-        let shade = if dark {
-            UIColorType::AccentLight2
-        } else {
-            UIColorType::AccentDark1
+        let fallback = || rgb(if dark { 0x82ccff } else { 0x005fb8 });
+        #[cfg(target_os = "macos")]
+        let accent = fallback();
+        #[cfg(windows)]
+        let accent = {
+            let shade = if dark {
+                UIColorType::AccentLight2
+            } else {
+                UIColorType::AccentDark1
+            };
+            self.colors
+                .as_ref()
+                .and_then(|settings| settings.GetColorValue(shade).ok())
+                .map(|c| rgb(u32::from_be_bytes([0, c.R, c.G, c.B])))
+                .unwrap_or_else(fallback)
         };
-        let accent = self
-            .colors
-            .as_ref()
-            .and_then(|settings| settings.GetColorValue(shade).ok())
-            .map(|c| rgb(u32::from_be_bytes([0, c.R, c.G, c.B])))
-            .unwrap_or_else(|| rgb(if dark { 0x82ccff } else { 0x005fb8 }));
         let secondary = rgb(if dark { 0xc7c7c7 } else { 0x565656 });
         let surface = rgba(if dark { 0xffffff0e } else { 0xffffffb0 });
         let link = |label: &'static str| {
@@ -906,7 +932,7 @@ impl Login {
             .flex_col()
             .items_center()
             .justify_center()
-            .font_family("Segoe UI")
+            .font_family(UI_FONT)
             .text_size(px(14.))
             .line_height(px(20.))
             .text_color(rgb(if dark { 0xffffff } else { 0x191919 }))
@@ -918,7 +944,7 @@ impl Login {
                     .mt(px(20.))
                     .child(link(text.switch_to).id("language").on_click(cx.listener(
                         |this, _, _, cx| {
-                            this.switch_language();
+                            this.switch_language(cx);
                             cx.notify();
                         },
                     ))),
@@ -959,6 +985,12 @@ impl Render for Login {
             .key_context("Login")
             .on_key_down(cx.listener(Self::key))
             .on_action(cx.listener(|this, _: &Submit, _, cx| this.submit_code(cx)));
+        #[cfg(target_os = "macos")]
+        {
+            root = root
+                .bg(rgb(if dark { 0x202022 } else { 0xf3f3f5 }))
+                .on_action(|_: &macos::Minimize, window, _| window.minimize_window());
+        }
         if let Some(start) = self.theme_changed {
             let t = start.elapsed().as_secs_f32() / 0.55;
             if t < 1. {
@@ -1031,11 +1063,18 @@ impl Render for Login {
 
 fn main() {
     media_cache::init();
-    gpui_platform::application().run(|cx: &mut App| {
+    let app = gpui_platform::application();
+    #[cfg(target_os = "macos")]
+    app.on_reopen(macos::show);
+    app.run(|cx: &mut App| {
+        #[cfg(windows)]
         identity::register(cx);
         cx.on_action(|_: &Quit, cx| cx.quit());
         cx.bind_keys([
+            #[cfg(windows)]
             gpui::KeyBinding::new("ctrl-q", Quit, None),
+            #[cfg(target_os = "macos")]
+            gpui::KeyBinding::new("cmd-q", Quit, None),
             gpui::KeyBinding::new("enter", Submit, Some("Login")),
         ]);
         let desktop = desktop::Desktop::load();
@@ -1044,16 +1083,25 @@ fn main() {
                 titlebar: Some(TitlebarOptions {
                     title: Some("MusicX+".into()),
                     appears_transparent: true,
-                    ..Default::default()
+                    #[cfg(target_os = "macos")]
+                    traffic_light_position: Some(gpui::point(px(14.), px(15.))),
+                    #[cfg(windows)]
+                    traffic_light_position: None,
                 }),
+                #[cfg(target_os = "macos")]
+                app_owns_titlebar_drag: true,
                 window_bounds: Some(desktop.window_bounds(cx)),
                 window_min_size: Some(size(px(420.), px(630.))),
+                #[cfg(windows)]
                 window_background: WindowBackgroundAppearance::MicaBackdrop,
                 ..Default::default()
             },
             |window, cx| {
                 let language = Language::load();
+                #[cfg(windows)]
                 tray::install(window, language);
+                #[cfg(target_os = "macos")]
+                macos::install(window, language, cx);
                 let view = cx.new(|cx| {
                     cx.observe_window_appearance(window, |view: &mut Login, _, cx| {
                         view.theme_changed = view.desktop.animations().then(Instant::now);
@@ -1062,9 +1110,11 @@ fn main() {
                     .detach();
                     cx.observe_window_bounds(window, |view, window, cx| {
                         // A minimized window does not report whether it was maximized.
-                        if !tray::minimized(window) {
-                            view.remember_window(window.window_bounds(), cx);
+                        #[cfg(windows)]
+                        if tray::minimized(window) {
+                            return;
                         }
+                        view.remember_window(window.window_bounds(), cx);
                     })
                     .detach();
                     cx.on_release(|view, _| view.desktop.flush_prefs()).detach();
@@ -1076,6 +1126,7 @@ fn main() {
                         language,
                         scramble: None,
                         theme_changed: None,
+                        #[cfg(windows)]
                         colors: system_colors(cx),
                         state: State::LoadingQr(Instant::now()),
                         session: LoginSession::Empty,

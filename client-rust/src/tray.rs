@@ -130,8 +130,6 @@ fn show_menu(hwnd: HWND) -> windows::core::Result<()> {
     }
 }
 
-pub static CLOSE_TO_TRAY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
-
 unsafe extern "system" fn messages(
     hwnd: HWND,
     msg: u32,
@@ -145,7 +143,7 @@ unsafe extern "system" fn messages(
         match msg {
             WM_CLOSE
                 if IsWindowVisible(hwnd).as_bool()
-                    && CLOSE_TO_TRAY.load(std::sync::atomic::Ordering::Relaxed)
+                    && crate::desktop::HIDE_ON_CLOSE.load(std::sync::atomic::Ordering::Relaxed)
                     && GetKeyState(VK_SHIFT.0 as i32) >= 0
                     && add(hwnd).is_ok() =>
             {

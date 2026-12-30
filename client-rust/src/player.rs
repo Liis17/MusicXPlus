@@ -1,23 +1,52 @@
+#[cfg(any(windows, test))]
+use crate::media_cache;
 use crate::{
-    Login, State,
-    audio::{self, Action, Engine, Event},
+    Login,
     library::{self, Track, matching_track},
-    media_cache::{self, Location, Source},
+    media_cache::Source,
     queue::Queue,
+};
+#[cfg(windows)]
+use crate::{
+    State,
+    audio::{self, Engine, Event},
+    media_cache::Location,
     renewal,
 };
 use gpui::{Context, Task};
+#[cfg(windows)]
+use std::time::Duration;
 use std::{
     collections::VecDeque,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
 };
+#[cfg(windows)]
 use windows::Media::MediaPlaybackStatus;
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Action {
+    #[cfg(windows)]
+    Play,
+    #[cfg(windows)]
+    Pause,
+    Toggle,
+    #[cfg(windows)]
+    Stop,
+    Previous,
+    Next,
+    Seek(f64),
+    Shuffle(bool),
+    Volume(f64),
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[cfg_attr(
+    target_os = "macos",
+    expect(dead_code, reason = "No macOS audio engine yet")
+)]
 pub enum Phase {
     #[default]
     Idle,
@@ -30,10 +59,17 @@ pub enum Phase {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(
+    target_os = "macos",
+    expect(dead_code, reason = "No macOS audio engine yet")
+)]
 pub enum Failure {
     NoSource,
     Request(library::Error),
+    #[cfg(windows)]
     Windows(i32),
+    #[cfg(target_os = "macos")]
+    NoEngine,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -43,6 +79,10 @@ pub enum PlayFrom {
     Next,
 }
 
+#[cfg_attr(
+    target_os = "macos",
+    expect(dead_code, reason = "No macOS audio engine yet")
+)]
 enum Attempt {
     Disk,
     Link(Source),
@@ -58,7 +98,9 @@ pub struct Player {
     pub unmuted: f64,
     want_play: bool,
     pub origin: PlayFrom,
+    #[cfg(windows)]
     engine: Option<Engine>,
+    #[cfg(windows)]
     events: Option<Task<()>>,
     clock: Option<Task<()>>,
     loading: Option<Task<()>>,
@@ -79,7 +121,9 @@ impl Default for Player {
             unmuted: 0.75,
             want_play: false,
             origin: PlayFrom::Next,
+            #[cfg(windows)]
             engine: None,
+            #[cfg(windows)]
             events: None,
             clock: None,
             loading: None,
@@ -108,6 +152,7 @@ impl Player {
             .or_else(|| track.artwork())
     }
 
+    #[cfg(windows)]
     fn ensure_engine(&mut self, cx: &mut Context<Login>) -> windows::core::Result<()> {
         if self.engine.is_some() {
             return Ok(());
@@ -132,21 +177,25 @@ impl Player {
         self.loading = None;
         self.clock = None;
         self.generation += 1;
+        #[cfg(windows)]
         if let Some(engine) = &mut self.engine {
             engine.reset();
         }
     }
 
     fn sync(&self) {
-        let Some(engine) = &self.engine else { return };
-        let status = match self.phase {
-            Phase::Playing => MediaPlaybackStatus::Playing,
-            Phase::Paused => MediaPlaybackStatus::Paused,
-            Phase::Loading => MediaPlaybackStatus::Changing,
-            _ => MediaPlaybackStatus::Stopped,
-        };
-        engine.status(status, self.queue.has_next(), self.queue.shuffled);
-        let _ = engine.timeline(self.position, self.duration);
+        #[cfg(windows)]
+        {
+            let Some(engine) = &self.engine else { return };
+            let status = match self.phase {
+                Phase::Playing => MediaPlaybackStatus::Playing,
+                Phase::Paused => MediaPlaybackStatus::Paused,
+                Phase::Loading => MediaPlaybackStatus::Changing,
+                _ => MediaPlaybackStatus::Stopped,
+            };
+            engine.status(status, self.queue.has_next(), self.queue.shuffled);
+            let _ = engine.timeline(self.position, self.duration);
+        }
     }
 
     // Return true only if a newly blocked current track needs an immediate successor.
@@ -178,6 +227,7 @@ impl Player {
         false
     }
 
+    #[cfg(any(windows, test))]
     fn begin(&mut self) {
         let track = self.queue.current().unwrap();
         self.position = 0.;
@@ -199,12 +249,14 @@ impl Player {
         if track.key().is_some() {
             self.attempts.push_back(Attempt::Refresh);
         }
+        #[cfg(windows)]
         if let Some(engine) = &self.engine {
             let _ = engine.metadata(track);
         }
         self.sync();
     }
 
+    #[cfg(windows)]
     fn set_playing(&mut self, play: bool, cx: &mut Context<Login>) {
         self.want_play = play;
         let Some(engine) = &self.engine else { return };
@@ -260,6 +312,7 @@ impl Player {
     fn stop_after_skip(&mut self) {
         let current = self.queue.current();
         self.duration = current.and_then(|t| t.duration).unwrap_or(0) as f64;
+        #[cfg(windows)]
         if let Some(track) = current {
             if let Some(engine) = &self.engine {
                 let _ = engine.metadata(track);
@@ -282,6 +335,7 @@ impl Player {
         }
     }
 
+    #[cfg(windows)]
     fn seek(&mut self, seconds: f64) {
         let seconds = seconds.clamp(0., self.duration);
         if matches!(self.phase, Phase::Playing | Phase::Paused)
@@ -296,6 +350,7 @@ impl Player {
     }
 }
 
+#[cfg(windows)]
 impl Login {
     pub fn play_current(&mut self, origin: PlayFrom, cx: &mut Context<Self>) {
         let player = &mut self.desktop.player;
@@ -517,11 +572,33 @@ impl Login {
         }
         cx.notify();
     }
+}
+
+#[cfg(target_os = "macos")]
+impl Player {
+    // Keep selection and queue navigation usable without opening or downloading audio.
+    fn select_silent(&mut self, origin: PlayFrom) {
+        self.stop(Phase::Unavailable(Failure::NoEngine));
+        self.origin = origin;
+        self.duration = self.queue.current().and_then(|t| t.duration).unwrap_or(0) as f64;
+    }
+}
+
+impl Login {
+    #[cfg(target_os = "macos")]
+    pub fn play_current(&mut self, origin: PlayFrom, cx: &mut Context<Self>) {
+        self.desktop.player.select_silent(origin);
+        self.desktop.cancel_seek();
+        self.desktop.reveal_queue_track();
+        cx.notify();
+    }
 
     pub fn control(&mut self, action: Action, cx: &mut Context<Self>) {
         let p = &mut self.desktop.player;
         match action {
+            #[cfg(windows)]
             Action::Toggle | Action::Play if p.queue.current().is_none() => self.play_first(cx),
+            #[cfg(windows)]
             Action::Toggle | Action::Play | Action::Pause => {
                 let play = action == Action::Play || (action == Action::Toggle && !p.playing());
                 if matches!(p.phase, Phase::Loading | Phase::Playing | Phase::Paused) {
@@ -530,6 +607,7 @@ impl Login {
                     self.play_current(PlayFrom::Next, cx);
                 }
             }
+            #[cfg(windows)]
             Action::Stop => p.stop(Phase::Finished),
             Action::Next if p.queue.has_next() => {
                 p.queue.cursor += 1;
@@ -537,6 +615,7 @@ impl Login {
             }
             Action::Previous if p.queue.current().is_some() => {
                 if p.position > 3. || p.queue.cursor == 0 {
+                    #[cfg(windows)]
                     if matches!(p.phase, Phase::Playing | Phase::Paused) {
                         p.seek(0.);
                     } else {
@@ -557,11 +636,13 @@ impl Login {
                 if p.volume > 0. {
                     p.unmuted = p.volume;
                 }
+                #[cfg(windows)]
                 if let Some(e) = &p.engine {
                     let _ = e.volume(p.volume);
                 }
                 self.remember_volume(cx);
             }
+            #[cfg(windows)]
             Action::Seek(position) => p.seek(position),
             _ => return,
         }
@@ -572,6 +653,29 @@ impl Login {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mac_selection_keeps_queue_without_starting_a_source_or_clock() {
+        let tracks = serde_json::from_str(
+            r#"[{"artist":"A","title":"One"},{"artist":"B","title":"Two","duration":83}]"#,
+        )
+        .unwrap();
+        let mut p = Player::default();
+        assert!(p.queue.start(
+            Arc::new(tracks),
+            library::TrackSource::Library,
+            vec![0, 1],
+            Some(1),
+            true
+        ));
+        p.select_silent(PlayFrom::Click);
+        assert_eq!(p.queue.current().unwrap().title, "Two");
+        assert_eq!(p.duration, 83.);
+        assert_eq!(p.phase, Phase::Unavailable(Failure::NoEngine));
+        assert!(!p.playing() && p.attempts.is_empty() && p.loading.is_none() && p.clock.is_none());
+        assert_eq!(p.window_title(), "MusicX+");
+    }
 
     #[test]
     fn reopening_a_list_prunes_new_blocks_without_restarting_the_current_track() {
