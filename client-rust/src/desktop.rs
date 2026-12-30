@@ -100,6 +100,7 @@ pub struct Desktop {
     restriction: Option<restriction::Dialog>,
     before_queue: Option<Navigation>,
     collapse: Transition,
+    account_menu: bool,
     prefs: Preferences,
     account: u64,
     save_error: bool,
@@ -154,6 +155,7 @@ impl Desktop {
         self.restriction = None;
         self.before_queue = None;
         self.collapse = Transition::default();
+        self.account_menu = false;
         self.account = 0;
     }
     pub fn open(&mut self, user: u64) {
@@ -163,6 +165,7 @@ impl Desktop {
         }
     }
     fn navigate(&mut self, page: Page) {
+        self.account_menu = false;
         let animate = self.nav.page != page && self.animations();
         let next = Navigation {
             page,
@@ -241,6 +244,11 @@ impl Desktop {
     }
 
     pub fn key(&mut self, event: &gpui::KeyDownEvent, cx: &mut Context<Login>) {
+        if self.account_menu && event.keystroke.key == "escape" {
+            self.account_menu = false;
+            cx.notify();
+            return;
+        }
         if self.nav.page == Page::Queue && event.keystroke.key == "escape" {
             self.toggle_queue();
             cx.notify();
@@ -440,53 +448,6 @@ impl Desktop {
             .pt(px(8.))
             .pb(px(14.))
             .gap(px(4.))
-            .child(
-                div()
-                    .id("account")
-                    .flex()
-                    .items_center()
-                    .relative()
-                    .h(px(60.))
-                    .mb(px(18.))
-                    .rounded(px(6.))
-                    .when(self.nav.page == Page::Profile, |d| {
-                        d.bg(t.hover).child(t.marker())
-                    })
-                    .hover(move |d| d.bg(t.hover))
-                    .cursor_pointer()
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .mx(px(6. + 4. * expanded))
-                            .child(avatar(lib, t, 32. + 8. * expanded)),
-                    )
-                    .when(label_opacity > 0., |d| {
-                        d.child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .pr(px(6.))
-                                .opacity(label_opacity)
-                                .child(
-                                    div()
-                                        .truncate()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .child(lib.name.clone()),
-                                )
-                                .child(
-                                    div()
-                                        .text_color(t.muted)
-                                        .text_size(px(12.))
-                                        .truncate()
-                                        .child(t.label(s.account)),
-                                ),
-                        )
-                    })
-                    .on_click(cx.listener(|a, _, _, cx| {
-                        a.desktop.navigate(Page::Profile);
-                        cx.notify();
-                    })),
-            )
             .child(nav(
                 Page::Music,
                 s.music,
@@ -715,6 +676,7 @@ impl Desktop {
         self.nav.end_drag();
         self.nav.search.active = false;
         self.nav.language_menu = false;
+        self.account_menu = false;
         self.sliders = Default::default();
         window.toggle_fullscreen();
         cx.notify();
@@ -745,6 +707,94 @@ impl Desktop {
                     cx.notify();
                 })),
         )
+    }
+
+    pub fn title_account(
+        &self,
+        lib: &Library,
+        t: Theme,
+        s: &Strings,
+        cx: &mut Context<Login>,
+    ) -> gpui::AnyElement {
+        let item = |id, label, glyph, selected| {
+            div()
+                .id(id)
+                .flex()
+                .relative()
+                .items_center()
+                .gap(px(12.))
+                .h(px(36.))
+                .px(px(14.))
+                .rounded(px(4.))
+                .cursor_pointer()
+                .when(selected, |d| d.bg(t.hover).child(t.marker()))
+                .hover(move |d| d.bg(t.hover))
+                .child(icon(glyph, 16.))
+                .child(t.label(label))
+        };
+        let page = |id, label, glyph, page| {
+            item(id, label, glyph, self.nav.page == page)
+                .on_click(cx.listener(move |a, _, _, cx| a.show_page(page, cx)))
+        };
+        div()
+            .relative()
+            .w(px(crate::ACCOUNT_WIDTH))
+            .h_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .id("account")
+                    .p(px(3.))
+                    .rounded_full()
+                    .cursor_pointer()
+                    .hover(move |d| d.bg(t.hover))
+                    .child(avatar(lib, t, 28.))
+                    // While open, on_mouse_down_out closes the menu. A click handler would reopen it.
+                    .when(!self.account_menu, |d| {
+                        d.on_click(cx.listener(|a, _, _, cx| {
+                            a.desktop.account_menu = true;
+                            cx.notify();
+                        }))
+                    }),
+            )
+            .when(self.account_menu, |d| {
+                d.child(gpui::deferred(
+                    div()
+                        .id("account-menu")
+                        .occlude()
+                        .absolute()
+                        .top(px(crate::DESKTOP_TITLE_HEIGHT))
+                        .right_0()
+                        .w(px(180.))
+                        .rounded(px(8.))
+                        .p(px(4.))
+                        .shadow_md()
+                        .bg(rgb(if t.dark { 0x303030 } else { 0xfafafa }))
+                        .on_mouse_down_out(cx.listener(|a, _, _, cx| {
+                            a.desktop.account_menu = false;
+                            cx.notify();
+                        }))
+                        .child(page(
+                            "account-profile",
+                            s.profile,
+                            "\u{e77b}",
+                            Page::Profile,
+                        ))
+                        .child(page(
+                            "account-settings",
+                            s.settings,
+                            "\u{e713}",
+                            Page::Settings,
+                        ))
+                        .child(
+                            item("account-logout", s.logout, "\u{f3b1}", false)
+                                .on_click(cx.listener(|a, _, _, cx| a.logout(cx))),
+                        ),
+                ))
+            })
+            .into_any_element()
     }
 
     pub fn title_search(
