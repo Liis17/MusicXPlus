@@ -2,6 +2,7 @@ use crate::{
     Login, State,
     audio::{self, Action, Engine, Event},
     library::{self, Track, matching_track},
+    loudness::{self, Loudness},
     media_cache::{self, Location, Source},
     queue::Queue,
     renewal,
@@ -9,6 +10,7 @@ use crate::{
 use gpui::{Context, Task};
 use std::{
     collections::VecDeque,
+    path::PathBuf,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -66,6 +68,11 @@ pub struct Player {
     generation: u64,
     attempts: VecDeque<Attempt>,
     page: Arc<Vec<Track>>,
+    // Where to continue after the audio device changes.
+    resume: f64,
+    file: Option<PathBuf>,
+    loudness: Option<Loudness>,
+    measuring: Option<Task<()>>,
 }
 
 impl Default for Player {
@@ -87,6 +94,10 @@ impl Default for Player {
             generation: 0,
             attempts: VecDeque::new(),
             page: Arc::default(),
+            resume: 0.,
+            file: None,
+            loudness: None,
+            measuring: None,
         }
     }
 }
@@ -131,6 +142,9 @@ impl Player {
         self.cancel.store(true, Ordering::Relaxed);
         self.loading = None;
         self.clock = None;
+        self.file = None;
+        self.loudness = None;
+        self.measuring = None;
         self.generation += 1;
         if let Some(engine) = &mut self.engine {
             engine.reset();
@@ -181,6 +195,7 @@ impl Player {
     fn begin(&mut self) {
         let track = self.queue.current().unwrap();
         self.position = 0.;
+        self.resume = 0.;
         self.duration = track.duration.unwrap_or(0) as f64;
         self.phase = Phase::Loading;
         self.want_play = true;
@@ -315,6 +330,42 @@ impl Login {
         self.attempt_source(Failure::NoSource, cx);
     }
 
+    // Rebuild the playback of the same track for another audio device.
+    fn reopen(&mut self, cx: &mut Context<Self>) {
+        let p = &mut self.desktop.player;
+        let (position, want_play) = (p.position, p.want_play);
+        p.begin();
+        p.position = position;
+        p.resume = position;
+        p.want_play = want_play;
+        self.sync_player_cover(cx);
+        self.attempt_source(Failure::NoSource, cx);
+    }
+
+    pub fn apply_normalization(&mut self, cx: &mut Context<Self>) {
+        let on = self.desktop.normalization();
+        let p = &mut self.desktop.player;
+        p.measuring = None;
+        let Some(engine) = &p.engine else { return };
+        let gain = p.loudness.filter(|_| on).map_or(1., Loudness::gain);
+        engine.gain(gain);
+        if !on || p.loudness.is_some() {
+            return;
+        }
+        // The setting was turned on after this file had been opened.
+        let Some(path) = p.file.clone() else { return };
+        p.measuring = Some(cx.spawn(async move |view, cx| {
+            let loudness = smol::unblock(move || loudness::measure(&path)).await;
+            let _ = view.update(cx, |this, _| {
+                let p = &mut this.desktop.player;
+                p.loudness = loudness;
+                if let (Some(engine), Some(loudness)) = (&p.engine, loudness) {
+                    engine.gain(loudness.gain());
+                }
+            });
+        }));
+    }
+
     pub fn sync_player_cover(&mut self, cx: &mut Context<Self>) {
         let Some(url) = self
             .desktop
@@ -380,11 +431,15 @@ impl Login {
     }
 
     fn attempt_source(&mut self, previous: Failure, cx: &mut Context<Self>) {
+        let normalize = self.desktop.normalization();
         let p = &mut self.desktop.player;
         p.cancel_attempt();
         let (Some(attempt), State::SignedIn(lib)) = (p.attempts.pop_front(), &self.state) else {
             p.stop(Phase::Unavailable(previous));
             cx.notify();
+            return;
+        };
+        let Some((graph, events)) = p.engine.as_ref().map(Engine::loader) else {
             return;
         };
         let generation = p.generation;
@@ -436,11 +491,20 @@ impl Login {
                 Attempt::Refresh => Err(previous),
             })
             .await;
-            let source = match location {
+            let file = match &location {
+                Ok(Location::File(path)) => Some(path.clone()),
+                _ => None,
+            };
+            // Measure first, so the volume does not jump after the track starts.
+            let loudness = match file.clone().filter(|_| normalize) {
+                Some(path) => smol::unblock(move || loudness::measure(&path)).await,
+                None => None,
+            };
+            let media = match location {
                 Ok(loc) => {
                     smol::future::or(
                         async {
-                            audio::source(&loc)
+                            audio::load(&loc, graph, &events)
                                 .await
                                 .map_err(|e| Failure::Windows(e.code().0))
                         },
@@ -461,12 +525,17 @@ impl Login {
                 let Some(engine) = &mut p.engine else {
                     return false;
                 };
-                match source.and_then(|source| {
+                match media.and_then(|media| {
                     engine
-                        .open(&source, generation)
+                        .open(media, generation)
                         .map_err(|e| Failure::Windows(e.code().0))
                 }) {
-                    Ok(()) => true,
+                    Ok(()) => {
+                        p.file = file.filter(|_| engine.plays_file());
+                        p.loudness = loudness;
+                        this.apply_normalization(cx);
+                        true
+                    }
                     Err(reason) => {
                         this.attempt_source(reason, cx);
                         false
@@ -500,6 +569,9 @@ impl Login {
                     .and_then(Engine::duration)
                     .unwrap_or(p.duration);
                 p.phase = Phase::Paused;
+                if p.resume > 0. {
+                    p.seek(p.resume);
+                }
                 p.set_playing(p.want_play, cx);
             }
             Event::Ended(g) if g == p.generation => {
@@ -512,6 +584,13 @@ impl Login {
             }
             Event::Failed(g, code) if g == p.generation => {
                 self.attempt_source(Failure::Windows(code), cx)
+            }
+            Event::DeviceChanged => {
+                let affected = p.file.is_some() || p.phase == Phase::Loading;
+                if !p.engine.as_mut().is_some_and(Engine::close_graph) || !affected {
+                    return;
+                }
+                self.reopen(cx);
             }
             _ => return,
         }
@@ -557,7 +636,7 @@ impl Login {
                 if p.volume > 0. {
                     p.unmuted = p.volume;
                 }
-                if let Some(e) = &p.engine {
+                if let Some(e) = &mut p.engine {
                     let _ = e.volume(p.volume);
                 }
                 self.remember_volume(cx);

@@ -9,6 +9,7 @@ mod desktop;
 mod i18n;
 mod identity;
 mod library;
+mod loudness;
 mod media_cache;
 mod otp;
 mod player;

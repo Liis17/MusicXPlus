@@ -4,10 +4,18 @@ use std::path::Path;
 use windows::{
     Foundation::{TimeSpan, TypedEventHandler, Uri},
     Media::{
+        Audio::{
+            AudioDeviceOutputNode, AudioGraph, AudioGraphSettings, AudioSubmixNode,
+            MediaSourceAudioInputNode,
+        },
         Core::MediaSource,
+        Devices::{AudioDeviceRole, DefaultAudioRenderDeviceChangedEventArgs, MediaDevice},
         MediaPlaybackStatus, MediaPlaybackType,
+        MediaProperties::AudioEncodingProperties,
         Playback::{MediaPlaybackSession, MediaPlayer, MediaPlayerFailedEventArgs},
-        PlaybackPositionChangeRequestedEventArgs, ShuffleEnabledChangeRequestedEventArgs,
+        PlaybackPositionChangeRequestedEventArgs,
+        Render::AudioRenderCategory,
+        ShuffleEnabledChangeRequestedEventArgs,
         Streaming::Adaptive::AdaptiveMediaSource,
         SystemMediaTransportControls as Controls, SystemMediaTransportControlsButton as Button,
         SystemMediaTransportControlsButtonPressedEventArgs,
@@ -17,7 +25,7 @@ use windows::{
         StorageFile,
         Streams::{DataWriter, InMemoryRandomAccessStream, RandomAccessStreamReference},
     },
-    core::{HSTRING, Result},
+    core::{HSTRING, IInspectable, Result},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -39,12 +47,53 @@ pub enum Event {
     Opened(u64),
     Ended(u64),
     Failed(u64, i32),
+    DeviceChanged,
+}
+
+// Downloaded files play through this graph: track -> mix -> device.
+// Effects for every track, such as an equalizer, belong on `mix`.
+#[derive(Clone)]
+pub struct Graph {
+    graph: AudioGraph,
+    mix: AudioSubmixNode,
+    device: AudioDeviceOutputNode,
+}
+
+impl Graph {
+    async fn new(output: &Sender<Event>) -> Result<Self> {
+        let settings = AudioGraphSettings::Create(AudioRenderCategory::Media)?;
+        let graph = AudioGraph::CreateAsync(&settings)?.await?.Graph()?;
+        let device = graph
+            .CreateDeviceOutputNodeAsync()?
+            .await?
+            .DeviceOutputNode()?;
+        let rate = graph.EncodingProperties()?.SampleRate()?;
+        let format = AudioEncodingProperties::CreatePcm(rate, 2, 32)?;
+        format.SetSubtype(&"Float".into())?;
+        let mix = graph.CreateSubmixNodeWithFormat(&format)?;
+        mix.AddOutgoingConnection(&device)?;
+        let tx = output.clone();
+        graph.UnrecoverableErrorOccurred(&TypedEventHandler::new(move |_, _| {
+            let _ = tx.try_send(Event::DeviceChanged);
+            Ok(())
+        }))?;
+        Ok(Self { graph, mix, device })
+    }
+}
+
+pub enum Media {
+    File(Graph, MediaSourceAudioInputNode),
+    Stream(MediaSource),
 }
 
 pub struct Engine {
     player: MediaPlayer,
     session: MediaPlaybackSession,
     controls: Option<Controls>,
+    graph: Option<Graph>,
+    file: Option<MediaSourceAudioInputNode>,
+    volume: f64,
+    device_changed: Option<i64>,
     output: Sender<Event>,
     opened: Option<i64>,
     ended: Option<i64>,
@@ -65,7 +114,36 @@ async fn local_file(path: &Path) -> Result<StorageFile> {
     StorageFile::GetFileFromPathAsync(&HSTRING::from(path.as_os_str()))?.await
 }
 
-pub async fn source(location: &Location) -> Result<MediaSource> {
+// The graph plays silence when a network source stalls, so only files use it.
+// MediaPlayer buffers streams and also covers a graph that cannot be created.
+pub async fn load(
+    location: &Location,
+    graph: Option<Graph>,
+    output: &Sender<Event>,
+) -> Result<Media> {
+    if let Location::File(path) = location
+        && let Ok(media) = file(path, graph, output).await
+    {
+        return Ok(media);
+    }
+    source(location).await.map(Media::Stream)
+}
+
+async fn file(path: &Path, graph: Option<Graph>, output: &Sender<Event>) -> Result<Media> {
+    let source = MediaSource::CreateFromStorageFile(&local_file(path).await?)?;
+    let graph = match graph {
+        Some(graph) => graph,
+        None => Graph::new(output).await?,
+    };
+    let node = graph
+        .graph
+        .CreateMediaSourceAudioInputNodeAsync(&source)?
+        .await?
+        .Node()?;
+    Ok(Media::File(graph, node))
+}
+
+async fn source(location: &Location) -> Result<MediaSource> {
     match location {
         Location::File(path) => MediaSource::CreateFromStorageFile(&local_file(path).await?),
         Location::Stream(url) => MediaSource::CreateFromUri(&Uri::CreateUri(&url.as_str().into())?),
@@ -153,10 +231,26 @@ impl Engine {
         let session = player.PlaybackSession()?;
         // A machine with system media controls disabled should still play audio locally.
         let controls = system_controls(&player, &output).ok();
+        let tx = output.clone();
+        let device_changed =
+            MediaDevice::DefaultAudioRenderDeviceChanged(&TypedEventHandler::<
+                IInspectable,
+                DefaultAudioRenderDeviceChangedEventArgs,
+            >::new(move |_, args| {
+                if args.ok()?.Role()? == AudioDeviceRole::Default {
+                    let _ = tx.try_send(Event::DeviceChanged);
+                }
+                Ok(())
+            }))
+            .ok();
         Ok(Self {
             player,
             session,
             controls,
+            graph: None,
+            file: None,
+            volume,
+            device_changed,
             output,
             opened: None,
             ended: None,
@@ -176,9 +270,60 @@ impl Engine {
         }
         let _ = self.player.Pause();
         let _ = self.player.SetSource(None);
+        // A stopped graph releases the audio device.
+        if let Some(graph) = &self.graph {
+            let _ = graph.graph.Stop();
+        }
+        if let Some(node) = self.file.take() {
+            let _ = node.Close();
+        }
     }
 
-    pub fn open(&mut self, source: &MediaSource, generation: u64) -> Result<()> {
+    // Return true if a graph existed and has to be built for the new device.
+    pub fn close_graph(&mut self) -> bool {
+        let Some(graph) = &self.graph else {
+            return false;
+        };
+        let graph = graph.graph.clone();
+        if self.file.is_some() {
+            self.reset();
+        }
+        self.graph = None;
+        let _ = graph.Close();
+        true
+    }
+
+    pub fn loader(&self) -> (Option<Graph>, Sender<Event>) {
+        (self.graph.clone(), self.output.clone())
+    }
+
+    pub fn open(&mut self, media: Media, generation: u64) -> Result<()> {
+        match media {
+            Media::File(graph, node) => self.open_file(graph, node, generation),
+            Media::Stream(source) => self.open_stream(&source, generation),
+        }
+    }
+
+    fn open_file(
+        &mut self,
+        graph: Graph,
+        node: MediaSourceAudioInputNode,
+        generation: u64,
+    ) -> Result<()> {
+        graph.device.SetOutgoingGain(self.volume)?;
+        let tx = self.output.clone();
+        node.MediaSourceCompleted(&TypedEventHandler::new(move |_, _| {
+            let _ = tx.try_send(Event::Ended(generation));
+            Ok(())
+        }))?;
+        node.AddOutgoingConnection(&graph.mix)?;
+        self.graph = Some(graph);
+        self.file = Some(node);
+        let _ = self.output.try_send(Event::Opened(generation));
+        Ok(())
+    }
+
+    fn open_stream(&mut self, source: &MediaSource, generation: u64) -> Result<()> {
         let tx = self.output.clone();
         self.opened = Some(
             self.player
@@ -212,26 +357,55 @@ impl Engine {
     }
 
     pub fn play(&self) -> Result<()> {
-        self.player.Play()
+        match (&self.file, &self.graph) {
+            (Some(_), Some(graph)) => graph.graph.Start(),
+            _ => self.player.Play(),
+        }
     }
     pub fn pause(&self) -> Result<()> {
-        self.player.Pause()
+        match (&self.file, &self.graph) {
+            (Some(_), Some(graph)) => graph.graph.Stop(),
+            _ => self.player.Pause(),
+        }
     }
-    pub fn volume(&self, value: f64) -> Result<()> {
-        self.player.SetVolume(value.clamp(0., 1.))
+    pub fn volume(&mut self, value: f64) -> Result<()> {
+        self.volume = value.clamp(0., 1.);
+        if let Some(graph) = &self.graph {
+            graph.device.SetOutgoingGain(self.volume)?;
+        }
+        self.player.SetVolume(self.volume)
+    }
+    pub fn plays_file(&self) -> bool {
+        self.file.is_some()
+    }
+    // The gain of the current track, separate from the volume chosen by the user.
+    pub fn gain(&self, value: f64) {
+        if let Some(node) = &self.file {
+            let _ = node.SetOutgoingGain(value);
+        }
     }
     pub fn position(&self) -> Option<f64> {
-        self.session.Position().ok().map(seconds)
+        match &self.file {
+            Some(node) => node.Position(),
+            None => self.session.Position(),
+        }
+        .ok()
+        .map(seconds)
     }
     pub fn duration(&self) -> Option<f64> {
-        self.session
-            .NaturalDuration()
-            .ok()
-            .map(seconds)
-            .filter(|t| *t > 0.)
+        match &self.file {
+            Some(node) => node.Duration(),
+            None => self.session.NaturalDuration(),
+        }
+        .ok()
+        .map(seconds)
+        .filter(|t| *t > 0.)
     }
 
     pub fn seek(&self, value: f64) -> bool {
+        if let Some(node) = &self.file {
+            return node.Seek(time(value)).is_ok();
+        }
         self.session.CanSeek().unwrap_or(false) && self.session.SetPosition(time(value)).is_ok()
     }
 
@@ -285,6 +459,10 @@ impl Engine {
 impl Drop for Engine {
     fn drop(&mut self) {
         self.reset();
+        self.close_graph();
+        if let Some(token) = self.device_changed {
+            let _ = MediaDevice::RemoveDefaultAudioRenderDeviceChanged(token);
+        }
         if let Some(controls) = &self.controls {
             let _ = controls.SetPlaybackStatus(MediaPlaybackStatus::Closed);
             let _ = controls.SetIsEnabled(false);
@@ -334,9 +512,11 @@ mod tests {
         assert!(controls.IsEnabled()? && controls.IsNextEnabled()? && controls.ShuffleEnabled()?);
         let title = controls.DisplayUpdater()?.MusicProperties()?.Title()?;
         assert_eq!(title.to_string_lossy(), track.title);
-        let src = smol::block_on(source(&Location::File(path.to_path_buf())))?;
-        engine.open(&src, 1)?;
+        let location = Location::File(path.to_path_buf());
+        let src = smol::block_on(source(&location))?;
+        engine.open(Media::Stream(src), 1)?;
         assert_eq!(event(), Some(Event::Opened(1)));
+        assert!(!engine.plays_file());
         assert!((engine.duration().unwrap() - 2.).abs() < 0.1);
         engine.play()?;
         engine.pause()?;
@@ -344,6 +524,34 @@ mod tests {
         engine.timeline(1., 2.)?;
         engine.play()?;
         assert_eq!(event(), Some(Event::Ended(1)));
+
+        let open = |engine: &mut Engine, generation| {
+            engine.reset();
+            let (graph, output) = engine.loader();
+            engine.open(smol::block_on(load(&location, graph, &output))?, generation)?;
+            assert!(engine.plays_file());
+            assert_eq!(event(), Some(Event::Opened(generation)));
+            Ok::<_, windows::core::Error>(())
+        };
+        open(&mut engine, 2)?;
+        assert!((engine.duration().unwrap() - 2.).abs() < 0.1);
+        engine.gain(0.5);
+        engine.play()?;
+        std::thread::sleep(Duration::from_millis(400));
+        engine.pause()?;
+        std::thread::sleep(Duration::from_millis(100));
+        let paused = engine.position().unwrap();
+        assert!(paused > 0.1 && paused < 1., "{paused}");
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(engine.position().unwrap(), paused);
+
+        // Another audio device needs a new graph at the same position.
+        assert!(engine.close_graph() && !engine.close_graph());
+        open(&mut engine, 3)?;
+        assert!(engine.seek(1.5));
+        assert!((engine.position().unwrap() - 1.5).abs() < 0.1);
+        engine.play()?;
+        assert_eq!(event(), Some(Event::Ended(3)));
         Ok(())
     }
 }

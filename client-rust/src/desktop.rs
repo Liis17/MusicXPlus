@@ -54,6 +54,7 @@ struct Preferences {
     maximized: bool,
     volume: f64,
     unmuted: f64,
+    normalize: bool,
 }
 impl Default for Preferences {
     fn default() -> Self {
@@ -65,6 +66,7 @@ impl Default for Preferences {
             maximized: false,
             volume: 0.75,
             unmuted: 0.75,
+            normalize: false,
         }
     }
 }
@@ -229,6 +231,9 @@ impl Desktop {
     }
     pub fn animations(&self) -> bool {
         !self.prefs.disable_animations
+    }
+    pub fn normalization(&self) -> bool {
+        self.prefs.normalize
     }
     pub fn reset(&mut self) {
         self.player = Default::default();
@@ -1053,6 +1058,7 @@ impl Desktop {
                     tray::CLOSE_TO_TRAY
                         .store(!d.prefs.quit_on_close, std::sync::atomic::Ordering::Relaxed);
                     d.save_prefs();
+                    a.apply_normalization(cx);
                     cx.notify();
                 }))
         };
@@ -1214,14 +1220,24 @@ impl Desktop {
         );
         rows.extend(section(
             s.behavior,
-            vec![(
-                found(&[s.tray, s.tray_hint]),
-                row("\u{e921}", s.tray, Some(s.tray_hint)).child(toggle(
-                    "tray",
-                    !self.prefs.quit_on_close,
-                    |p| p.quit_on_close = !p.quit_on_close,
-                )),
-            )],
+            vec![
+                (
+                    found(&[s.normalize, s.normalize_hint]),
+                    row("\u{e767}", s.normalize, Some(s.normalize_hint)).child(toggle(
+                        "normalize",
+                        self.normalization(),
+                        |p| p.normalize = !p.normalize,
+                    )),
+                ),
+                (
+                    found(&[s.tray, s.tray_hint]),
+                    row("\u{e921}", s.tray, Some(s.tray_hint)).child(toggle(
+                        "tray",
+                        !self.prefs.quit_on_close,
+                        |p| p.quit_on_close = !p.quit_on_close,
+                    )),
+                ),
+            ],
         ));
         container.child(
             stack
@@ -1914,7 +1930,7 @@ mod tests {
         assert_eq!((d.player.volume, d.player.unmuted), (0., 0.3));
         d.reset();
         assert_eq!((d.player.volume, d.player.unmuted), (0., 0.3));
-        assert!(d.prefs.compact && !d.prefs.maximized);
+        assert!(d.prefs.compact && !d.prefs.maximized && !d.normalization());
         assert_eq!(d.prefs.window_size, (1280., 720.));
     }
 
