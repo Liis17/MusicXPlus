@@ -1,6 +1,6 @@
 [package]
 name = "musicxplus"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 
 [dependencies]
@@ -9,7 +9,7 @@ getrandom = "0.3"
 async-channel = "2.5"
 gpui = "0.3"
 gpui_platform = "0.3"
-image = { version = "0.25", default-features = false, features = ["bmp", "jpeg", "png", "webp"] }
+image = { version = "0.25", default-features = false, features = ["bmp", "ico", "jpeg", "png", "webp"] }
 qrcode = { version = "0.14", default-features = false, features = ["image"] }
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "native-tls"] }
 serde = { version = "1", features = ["derive"] }
@@ -19,8 +19,9 @@ raw-window-handle = "0.6"
 windows = { version = "0.62", features = [
     "Foundation", "Media_Core", "Media_Playback", "Media_Streaming_Adaptive",
     "Storage_Streams", "UI_ViewManagement",
-    "Win32_Security_Credentials", "Win32_System_LibraryLoader",
-    "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging",
+    "Win32_Security_Credentials", "Win32_Storage_EnhancedStorage", "Win32_Storage_FileSystem",
+    "Win32_System_Com_StructuredStorage", "Win32_System_Variant", "Win32_System_LibraryLoader",
+    "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell_PropertiesSystem", "Win32_UI_WindowsAndMessaging",
 ] }
 rusqlite = { version = "0.40.2", features = ["bundled"] }
 

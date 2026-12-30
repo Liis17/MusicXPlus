@@ -5,9 +5,17 @@ use crate::{
     library::{self, Library, Track, TrackSource},
     scramble, tray,
 };
-use gpui::{Context, Div, FontWeight, Pixels, Rgba, div, prelude::*, px, rgb, rgba};
+use gpui::{
+    Bounds, Context, Div, FontWeight, Pixels, Rgba, WindowBounds, div, prelude::*, px, rgb, rgba,
+    size,
+};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, fs, path::PathBuf, time::Instant};
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::PathBuf,
+    time::{Duration, Instant},
+};
 
 #[path = "catalog.rs"]
 mod catalog;
@@ -26,6 +34,7 @@ enum Page {
     Queue,
     Profile,
     Settings,
+    Search,
 }
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
 enum Tab {
@@ -35,12 +44,29 @@ enum Tab {
     Albums,
     Artists,
 }
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(default)]
 struct Preferences {
     compact: bool,
     disable_animations: bool,
     quit_on_close: bool,
+    window_size: (f32, f32),
+    maximized: bool,
+    volume: f64,
+    unmuted: f64,
+}
+impl Default for Preferences {
+    fn default() -> Self {
+        Self {
+            compact: false,
+            disable_animations: false,
+            quit_on_close: false,
+            window_size: (1280., 720.),
+            maximized: false,
+            volume: 0.75,
+            unmuted: 0.75,
+        }
+    }
 }
 #[derive(Default)]
 struct Transition {
@@ -88,18 +114,29 @@ impl Navigation {
         self.search.selecting = false;
         self.scroll.end_drag();
     }
+
+    fn search_changed(&mut self) {
+        self.language_menu = false;
+        // Results from VK stay in place until the next request.
+        if self.page != Page::Search {
+            self.scroll = Default::default();
+        }
+    }
 }
 #[derive(Default)]
 pub struct Desktop {
     pub covers: crate::covers::Covers,
     pub player: crate::player::Player,
     sliders: player_ui::Sliders,
+    track_slide: player_ui::TrackSlide,
     nav: Navigation,
     catalog: catalog::Catalog,
     restriction: Option<restriction::Dialog>,
     before_queue: Option<Navigation>,
     collapse: Transition,
+    account_menu: bool,
     prefs: Preferences,
+    pending_save: Option<gpui::Task<()>>,
     account: u64,
     save_error: bool,
     pub session_save_error: bool,
@@ -130,6 +167,38 @@ impl Login {
         self.desktop.save_error = self.language.save().is_err();
         self.scramble = self.desktop.animations().then(scramble::Scramble::new);
     }
+
+    pub(super) fn remember_window(&mut self, bounds: WindowBounds, cx: &mut Context<Self>) {
+        let (bounds, maximized) = match bounds {
+            WindowBounds::Windowed(bounds) => (bounds, false),
+            WindowBounds::Maximized(bounds) => (bounds, true),
+            WindowBounds::Fullscreen(_) => return,
+        };
+        let size = (bounds.size.width / px(1.), bounds.size.height / px(1.));
+        let prefs = &mut self.desktop.prefs;
+        if (prefs.window_size, prefs.maximized) != (size, maximized) {
+            prefs.window_size = size;
+            prefs.maximized = maximized;
+            self.save_later(cx);
+        }
+    }
+
+    pub(super) fn remember_volume(&mut self, cx: &mut Context<Self>) {
+        self.desktop.prefs.volume = self.desktop.player.volume;
+        self.desktop.prefs.unmuted = self.desktop.player.unmuted;
+        self.save_later(cx);
+    }
+
+    // Resizing and slider drags change preferences on every mouse move.
+    fn save_later(&mut self, cx: &mut Context<Self>) {
+        self.desktop.pending_save = Some(cx.spawn(async move |view, cx| {
+            smol::Timer::after(Duration::from_millis(500)).await;
+            let _ = view.update(cx, |this, cx| {
+                this.desktop.flush_prefs();
+                cx.notify();
+            });
+        }));
+    }
 }
 
 impl Desktop {
@@ -141,17 +210,38 @@ impl Desktop {
             ..Self::default()
         }
     }
+    pub fn window_bounds(&self, cx: &gpui::App) -> WindowBounds {
+        let (width, height) = self.prefs.window_size;
+        let bounds = Bounds::centered(None, size(px(width), px(height)), cx);
+        if self.prefs.maximized {
+            WindowBounds::Maximized(bounds)
+        } else {
+            WindowBounds::Windowed(bounds)
+        }
+    }
+    pub fn flush_prefs(&mut self) {
+        if self.pending_save.take().is_some() {
+            self.save_prefs();
+        }
+    }
+    fn save_prefs(&mut self) {
+        self.save_error = write("settings.json", &self.prefs).is_err();
+    }
     pub fn animations(&self) -> bool {
         !self.prefs.disable_animations
     }
     pub fn reset(&mut self) {
         self.player = Default::default();
+        self.player.volume = self.prefs.volume;
+        self.player.unmuted = self.prefs.unmuted;
         self.sliders = Default::default();
+        self.track_slide = Default::default();
         self.nav = Navigation::default();
         self.catalog = Default::default();
         self.restriction = None;
         self.before_queue = None;
         self.collapse = Transition::default();
+        self.account_menu = false;
         self.account = 0;
     }
     pub fn open(&mut self, user: u64) {
@@ -161,6 +251,7 @@ impl Desktop {
         }
     }
     fn navigate(&mut self, page: Page) {
+        self.account_menu = false;
         let animate = self.nav.page != page && self.animations();
         let next = Navigation {
             page,
@@ -190,11 +281,16 @@ impl Desktop {
     }
 
     pub fn reveal_queue_track(&self) {
-        if self.nav.page == Page::Queue && self.player.queue.current().is_some() {
+        if self.nav.page == Page::Queue
+            && let Some(row) = self
+                .queue_rows()
+                .iter()
+                .position(|row| row.count == self.player.queue.cursor + 1)
+        {
             self.nav
                 .scroll
                 .handle
-                .scroll_to_item(self.player.queue.cursor, gpui::ScrollStrategy::Nearest);
+                .scroll_to_item(row, gpui::ScrollStrategy::Nearest);
         }
     }
 
@@ -239,7 +335,16 @@ impl Desktop {
     }
 
     pub fn key(&mut self, event: &gpui::KeyDownEvent, cx: &mut Context<Login>) {
-        if self.nav.page == Page::Queue && event.keystroke.key == "escape" {
+        if self.account_menu && event.keystroke.key == "escape" {
+            self.account_menu = false;
+            cx.notify();
+            return;
+        }
+        if self.nav.page == Page::Queue
+            && event.keystroke.key == "escape"
+            && !self.nav.search.active
+            && self.nav.search.text.is_empty()
+        {
             self.toggle_queue();
             cx.notify();
             return;
@@ -257,10 +362,7 @@ impl Desktop {
                 cx.notify();
                 return;
             }
-        } else if k.modifiers.control
-            && k.key == "f"
-            && matches!(n.page, Page::Music | Page::ForYou)
-        {
+        } else if k.modifiers.control && k.key == "f" {
             n.search.select_all();
         } else if n.search.active {
             n.search.key(event, cx);
@@ -268,7 +370,7 @@ impl Desktop {
             return;
         }
         if n.search.text != old {
-            n.scroll = Default::default();
+            n.search_changed();
         }
         cx.notify();
     }
@@ -279,6 +381,11 @@ impl Desktop {
         moving |= self.collapse.advance(now, 0.21);
         moving |= self.nav.page_entry.advance(now, 0.18);
         moving |= self.nav.tab_entry.advance(now, 0.16);
+        let backwards = self.player.origin == crate::player::PlayFrom::Previous;
+        let animated = self.animations();
+        self.track_slide
+            .follow(self.player.queue.current(), backwards, animated);
+        moving |= self.track_slide.advance(now);
         if moving {
             window.request_animation_frame();
         }
@@ -433,53 +540,6 @@ impl Desktop {
             .pt(px(8.))
             .pb(px(14.))
             .gap(px(4.))
-            .child(
-                div()
-                    .id("account")
-                    .flex()
-                    .items_center()
-                    .relative()
-                    .h(px(60.))
-                    .mb(px(18.))
-                    .rounded(px(6.))
-                    .when(self.nav.page == Page::Profile, |d| {
-                        d.bg(t.hover).child(t.marker())
-                    })
-                    .hover(move |d| d.bg(t.hover))
-                    .cursor_pointer()
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .mx(px(6. + 4. * expanded))
-                            .child(avatar(lib, t, 32. + 8. * expanded)),
-                    )
-                    .when(label_opacity > 0., |d| {
-                        d.child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .pr(px(6.))
-                                .opacity(label_opacity)
-                                .child(
-                                    div()
-                                        .truncate()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .child(lib.name.clone()),
-                                )
-                                .child(
-                                    div()
-                                        .text_color(t.muted)
-                                        .text_size(px(12.))
-                                        .truncate()
-                                        .child(t.label(s.account)),
-                                ),
-                        )
-                    })
-                    .on_click(cx.listener(|a, _, _, cx| {
-                        a.desktop.navigate(Page::Profile);
-                        cx.notify();
-                    })),
-            )
             .child(nav(
                 Page::Music,
                 s.music,
@@ -491,13 +551,6 @@ impl Desktop {
                 s.for_you,
                 "\u{e734}",
                 if t.dark { 0xf2bd76 } else { 0xb06a12 },
-            ))
-            .child(div().flex_1())
-            .child(nav(
-                Page::Settings,
-                s.settings,
-                "\u{e713}",
-                if t.dark { 0xc6d1df } else { 0x52647a },
             ));
         let title = match self.nav.page {
             Page::Music => s.music,
@@ -505,9 +558,10 @@ impl Desktop {
             Page::Queue => s.queue,
             Page::Profile => s.profile,
             Page::Settings => s.app,
+            Page::Search => s.search_page,
         };
         let queue = self.nav.page == Page::Queue;
-        let music = matches!(self.nav.page, Page::Music | Page::ForYou | Page::Queue);
+        let music = !matches!(self.nav.page, Page::Profile | Page::Settings);
         let inset = px(if t.small { 12. } else { 32. });
         let header = div()
             .flex()
@@ -708,6 +762,7 @@ impl Desktop {
         self.nav.end_drag();
         self.nav.search.active = false;
         self.nav.language_menu = false;
+        self.account_menu = false;
         self.sliders = Default::default();
         window.toggle_fullscreen();
         cx.notify();
@@ -740,20 +795,104 @@ impl Desktop {
         )
     }
 
-    pub fn title_search(
+    pub fn title_account(
         &self,
+        lib: &Library,
         t: Theme,
         s: &Strings,
         cx: &mut Context<Login>,
-    ) -> Option<gpui::AnyElement> {
-        if !matches!(self.nav.page, Page::Music | Page::ForYou) {
-            return None;
-        }
-        Some(self.search(t, s, cx).into_any_element())
+    ) -> gpui::AnyElement {
+        let item = |id, label, glyph, selected| {
+            div()
+                .id(id)
+                .flex()
+                .relative()
+                .items_center()
+                .gap(px(12.))
+                .h(px(36.))
+                .px(px(14.))
+                .rounded(px(4.))
+                .cursor_pointer()
+                .when(selected, |d| d.bg(t.hover).child(t.marker()))
+                .hover(move |d| d.bg(t.hover))
+                .child(icon(glyph, 16.))
+                .child(t.label(label))
+        };
+        let page = |id, label, glyph, page| {
+            item(id, label, glyph, self.nav.page == page)
+                .on_click(cx.listener(move |a, _, _, cx| a.show_page(page, cx)))
+        };
+        div()
+            .relative()
+            .w(px(crate::ACCOUNT_WIDTH))
+            .h_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .id("account")
+                    .p(px(3.))
+                    .rounded_full()
+                    .cursor_pointer()
+                    .hover(move |d| d.bg(t.hover))
+                    .child(avatar(lib, t, 28.))
+                    // While open, on_mouse_down_out closes the menu. A click handler would reopen it.
+                    .when(!self.account_menu, |d| {
+                        d.on_click(cx.listener(|a, _, _, cx| {
+                            a.desktop.account_menu = true;
+                            cx.notify();
+                        }))
+                    }),
+            )
+            .when(self.account_menu, |d| {
+                d.child(gpui::deferred(
+                    div()
+                        .id("account-menu")
+                        .occlude()
+                        .absolute()
+                        .top(px(crate::DESKTOP_TITLE_HEIGHT))
+                        .right_0()
+                        .w(px(180.))
+                        .rounded(px(8.))
+                        .p(px(4.))
+                        .shadow_md()
+                        .bg(rgb(if t.dark { 0x303030 } else { 0xfafafa }))
+                        .on_mouse_down_out(cx.listener(|a, _, _, cx| {
+                            a.desktop.account_menu = false;
+                            cx.notify();
+                        }))
+                        .child(page(
+                            "account-profile",
+                            s.profile,
+                            "\u{e77b}",
+                            Page::Profile,
+                        ))
+                        .child(page(
+                            "account-settings",
+                            s.settings,
+                            "\u{e713}",
+                            Page::Settings,
+                        ))
+                        .child(
+                            item("account-logout", s.logout, "\u{f3b1}", false)
+                                .on_click(cx.listener(|a, _, _, cx| a.logout(cx))),
+                        ),
+                ))
+            })
+            .into_any_element()
     }
 
-    fn search(&self, t: Theme, s: &Strings, cx: &mut Context<Login>) -> gpui::Stateful<Div> {
+    pub fn title_search(&self, t: Theme, s: &Strings, cx: &mut Context<Login>) -> gpui::AnyElement {
         let active = self.nav.search.active;
+        let hint = match self.nav.page {
+            Page::Music => s.search,
+            Page::ForYou => s.search_similar,
+            Page::Queue => s.search_queue,
+            Page::Profile => s.search_profile,
+            Page::Settings => s.search_settings,
+            Page::Search => s.search_vk,
+        };
         div()
             .id("search")
             .flex()
@@ -787,7 +926,7 @@ impl Desktop {
                                 .truncate()
                                 .when(active, |hint| hint.pl(px(4.)))
                                 .text_color(t.muted)
-                                .child(t.label(s.search)),
+                                .child(t.label(hint)),
                         )
                     })
                     .child(self.nav.search.editor(t.accent)),
@@ -801,8 +940,8 @@ impl Desktop {
                         .id("clear")
                         .cursor_pointer()
                         .on_click(cx.listener(|a, _, _, cx| {
-                            a.desktop.nav.scroll = Default::default();
                             a.desktop.nav.search = Default::default();
+                            a.desktop.nav.search_changed();
                             a.desktop.nav.search.active = true;
                             cx.notify();
                         })),
@@ -822,6 +961,7 @@ impl Desktop {
                     cx.notify();
                 }),
             )
+            .into_any_element()
     }
 }
 
@@ -834,12 +974,23 @@ impl Desktop {
         cx: &mut Context<Login>,
     ) -> gpui::Stateful<Div> {
         let s = lang.strings();
-        let section = |name| {
-            div()
-                .mt(px(16.))
-                .mb(px(4.))
-                .font_weight(FontWeight::SEMIBOLD)
-                .child(t.label(name))
+        let query = self.nav.search.text.trim().to_lowercase();
+        let found = |texts: &[&str]| texts.iter().any(|v| v.to_lowercase().contains(&query));
+        // Keep the matching rows. A match in the section name keeps all of them.
+        let section = |name: &'static str, rows: Vec<(bool, Div)>| {
+            let all = found(&[name]);
+            let rows: Vec<_> = rows
+                .into_iter()
+                .filter_map(|(hit, row)| (all || hit).then_some(row))
+                .collect();
+            let title = (!rows.is_empty()).then(|| {
+                div()
+                    .mt(px(16.))
+                    .mb(px(4.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(t.label(name))
+            });
+            title.into_iter().chain(rows).collect::<Vec<_>>()
         };
         let row = |glyph, title, description: Option<&'static str>| {
             div()
@@ -901,7 +1052,7 @@ impl Desktop {
                     change(&mut d.prefs);
                     tray::CLOSE_TO_TRAY
                         .store(!d.prefs.quit_on_close, std::sync::atomic::Ordering::Relaxed);
-                    d.save_error = write("settings.json", &d.prefs).is_err();
+                    d.save_prefs();
                     cx.notify();
                 }))
         };
@@ -911,7 +1062,34 @@ impl Desktop {
             .overflow_y_scroll()
             .child(div().h(px(1.)));
         let stack = div().flex().flex_col().gap(px(4.));
+        let nothing = || {
+            div()
+                .mt(px(16.))
+                .text_color(t.muted)
+                .child(t.label(s.no_results))
+        };
         if self.nav.page == Page::Profile {
+            let account = section(
+                s.account,
+                vec![
+                    (
+                        found(&[s.tracks, s.refresh]),
+                        row("\u{e8d6}", s.tracks, None)
+                            .when_some(lib.total, |d, n| d.child(n.to_string()))
+                            .child(t.button(s.refresh).id("update").on_click(cx.listener(
+                                |a, _, _, cx| a.prepare(crate::library::Refresh::Full, cx),
+                            ))),
+                    ),
+                    (
+                        found(&[s.local, s.logout]),
+                        row("\u{e8ac}", s.account, Some(s.local)).child(
+                            t.button(s.logout)
+                                .id("logout")
+                                .on_click(cx.listener(|a, _, _, cx| a.logout(cx))),
+                        ),
+                    ),
+                ],
+            );
             return container.child(
                 stack
                     .child(
@@ -940,21 +1118,8 @@ impl Desktop {
                                     ),
                             ),
                     )
-                    .child(section(s.account))
-                    .child(
-                        row("\u{e8d6}", s.tracks, None)
-                            .when_some(lib.total, |d, n| d.child(n.to_string()))
-                            .child(t.button(s.refresh).id("update").on_click(cx.listener(
-                                |a, _, _, cx| a.prepare(crate::library::Refresh::Full, cx),
-                            ))),
-                    )
-                    .child(
-                        row("\u{e8ac}", s.account, Some(s.local)).child(
-                            t.button(s.logout)
-                                .id("logout")
-                                .on_click(cx.listener(|a, _, _, cx| a.logout(cx))),
-                        ),
-                    ),
+                    .when(account.is_empty(), |d| d.child(nothing()))
+                    .children(account),
             );
         }
         let language_name = |lang| {
@@ -1009,6 +1174,8 @@ impl Desktop {
                                 .on_click(cx.listener(move |a, _, _, cx| {
                                     a.desktop.nav.language_menu = false;
                                     if a.language != option {
+                                        // The text matched rows in the previous language.
+                                        a.desktop.nav.search = Default::default();
                                         a.switch_language();
                                     }
                                     cx.notify();
@@ -1016,36 +1183,58 @@ impl Desktop {
                         })),
                 ))
             });
-        container.child(
-            stack
-                .child(section(s.appearance))
-                .child(row("\u{e774}", s.language, None).child(menu))
-                .child(
+        let mut rows = section(
+            s.appearance,
+            vec![
+                (
+                    found(&[
+                        s.language,
+                        language_name(Language::Russian),
+                        language_name(Language::English),
+                    ]),
+                    row("\u{e774}", s.language, None).child(menu),
+                ),
+                (
+                    found(&[s.compact, s.compact_hint]),
                     row("\u{e8fd}", s.compact, Some(s.compact_hint)).child(toggle(
                         "compact",
                         self.prefs.compact,
                         |p| p.compact = !p.compact,
                     )),
-                )
-                .child(
+                ),
+                (
+                    found(&[s.animations, s.animations_hint]),
                     row("\u{e790}", s.animations, Some(s.animations_hint)).child(toggle(
                         "animations",
                         self.animations(),
                         |p| p.disable_animations = !p.disable_animations,
                     )),
-                )
-                .child(section(s.behavior))
-                .child(row("\u{e921}", s.tray, Some(s.tray_hint)).child(toggle(
+                ),
+            ],
+        );
+        rows.extend(section(
+            s.behavior,
+            vec![(
+                found(&[s.tray, s.tray_hint]),
+                row("\u{e921}", s.tray, Some(s.tray_hint)).child(toggle(
                     "tray",
                     !self.prefs.quit_on_close,
                     |p| p.quit_on_close = !p.quit_on_close,
-                )))
-                .child(
-                    div()
-                        .mt(px(16.))
-                        .text_color(t.muted)
-                        .child(concat!("MusicX+  ", env!("CARGO_PKG_VERSION"))),
-                ),
+                )),
+            )],
+        ));
+        container.child(
+            stack
+                .when(rows.is_empty(), |d| d.child(nothing()))
+                .children(rows)
+                .when(query.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .mt(px(16.))
+                            .text_color(t.muted)
+                            .child(concat!("MusicX+  ", env!("CARGO_PKG_VERSION"))),
+                    )
+                }),
         )
     }
 }
@@ -1067,31 +1256,62 @@ fn group(track: &Track, tab: Tab) -> Option<(String, String)> {
 }
 struct Row {
     index: usize,
+    // Tracks in a collection, or the position in the queue.
     count: usize,
 }
+
+fn matches(track: &Track, query: &str) -> bool {
+    if query.is_empty() {
+        return true;
+    }
+    [
+        Some(&track.title),
+        Some(&track.artist),
+        track.album.as_ref().and_then(|a| a.title.as_ref()),
+    ]
+    .into_iter()
+    .flatten()
+    .any(|v| v.to_lowercase().contains(query))
+}
+
 impl Desktop {
+    // Only these pages list the tracks being filtered. On the others the text describes
+    // settings, queue entries or a request to VK, and must not limit what gets played.
+    fn list_filter(&self) -> String {
+        if matches!(self.nav.page, Page::Music | Page::ForYou) {
+            self.nav.search.text.trim().to_lowercase()
+        } else {
+            String::new()
+        }
+    }
+
+    fn queue_rows(&self) -> Vec<Row> {
+        let query = self.nav.search.text.trim().to_lowercase();
+        let q = &self.player.queue;
+        q.order
+            .iter()
+            .enumerate()
+            .filter(|(_, index)| matches(&q.tracks[**index], &query))
+            .map(|(position, &index)| Row {
+                index,
+                count: position + 1,
+            })
+            .collect()
+    }
+
     fn rows(&self, tracks: &[Track]) -> Vec<Row> {
         self.collect_rows(tracks, true)
     }
 
     fn collect_rows(&self, tracks: &[Track], group_results: bool) -> Vec<Row> {
         let n = &self.nav;
-        let query = n.search.text.trim().to_lowercase();
+        let query = self.list_filter();
         let mut rows = Vec::new();
         let mut groups = BTreeMap::new();
         let local_group =
             !self.remote_tracks() && n.tab != Tab::Tracks && (group_results || n.group.is_some());
         for (index, track) in tracks.iter().enumerate() {
-            if !query.is_empty()
-                && ![
-                    Some(&track.title),
-                    Some(&track.artist),
-                    track.album.as_ref().and_then(|a| a.title.as_ref()),
-                ]
-                .into_iter()
-                .flatten()
-                .any(|v| v.to_lowercase().contains(&query))
-            {
+            if !matches(track, &query) {
                 continue;
             }
             if local_group {
@@ -1312,7 +1532,7 @@ impl Desktop {
         };
         let grid = tab != Tab::Tracks && n.group.is_none();
         let playlists = tab == Tab::Playlists && grid;
-        if n.page == Page::ForYou {
+        if matches!(n.page, Page::ForYou | Page::Search) {
             if self.catalog.based_on.is_empty() {
                 return body.child(pane.child(center(s.select_track)));
             }
@@ -1323,7 +1543,11 @@ impl Desktop {
                     .mb(px(18.))
                     .pr(px(16.))
                     .text_color(t.muted)
-                    .child(t.label(s.similar_to))
+                    .child(t.label(if n.page == Page::Search {
+                        s.results_for
+                    } else {
+                        s.similar_to
+                    }))
                     .child(
                         div()
                             .truncate()
@@ -1415,19 +1639,16 @@ impl Desktop {
             );
         };
         let rows = if queue {
-            self.player
-                .queue
-                .order
-                .iter()
-                .map(|&index| Row { index, count: 1 })
-                .collect()
+            self.queue_rows()
         } else {
             self.rows(tracks)
         };
         let count = rows.len();
         body.child(if rows.is_empty() {
-            pane.child(center(if queue {
+            pane.child(center(if queue && self.player.queue.order.is_empty() {
                 s.empty_queue
+            } else if n.page == Page::Search {
+                s.no_results
             } else if tracks.is_empty() && source != TrackSource::Library {
                 s.no_tracks
             } else if tracks.is_empty() {
@@ -1490,7 +1711,7 @@ impl Desktop {
                                         .text_center()
                                         .text_size(px(13.))
                                         .text_color(if active { t.accent } else { t.muted })
-                                        .child((i + 1).to_string()),
+                                        .child(row.count.to_string()),
                                 )
                             })
                             .when(blocked, |d| d.opacity(if t.dark { 0.52 } else { 0.56 }))
@@ -1652,6 +1873,49 @@ mod tests {
         d.toggle_queue();
         d.toggle_queue();
         assert!(d.nav.page == Page::Settings);
+    }
+
+    #[test]
+    fn queue_search_keeps_positions_and_other_pages_never_limit_playback() {
+        let tracks: Vec<Track> = serde_json::from_str(
+            r#"[{"artist":"A","title":"One"},{"artist":"B","title":"Two"},{"artist":"B","title":"Six"}]"#,
+        )
+        .unwrap();
+        let mut d = Desktop::default();
+        d.player.queue.start(
+            std::sync::Arc::new(tracks.clone()),
+            TrackSource::Library,
+            vec![2, 0, 1],
+            Some(2),
+            false,
+        );
+        d.toggle_queue();
+        d.nav.search.text = " b ".into();
+        let rows: Vec<_> = d.queue_rows().iter().map(|r| (r.index, r.count)).collect();
+        assert_eq!(rows, [(2, 1), (1, 3)]);
+        for page in [Page::Queue, Page::Settings, Page::Profile, Page::Search] {
+            d.navigate(page);
+            d.nav.search.text = "b one".into();
+            assert_eq!(d.collect_rows(&tracks, false).len(), 3);
+        }
+        d.navigate(Page::Music);
+        d.nav.search.text = "b".into();
+        assert_eq!(d.collect_rows(&tracks, false).len(), 2);
+    }
+
+    #[test]
+    fn volume_survives_reset_and_old_settings_keep_the_defaults() {
+        let prefs = r#"{"compact":true,"volume":0.0,"unmuted":0.3}"#;
+        let mut d = Desktop {
+            prefs: serde_json::from_str(prefs).unwrap(),
+            ..Default::default()
+        };
+        d.open(1);
+        assert_eq!((d.player.volume, d.player.unmuted), (0., 0.3));
+        d.reset();
+        assert_eq!((d.player.volume, d.player.unmuted), (0., 0.3));
+        assert!(d.prefs.compact && !d.prefs.maximized);
+        assert_eq!(d.prefs.window_size, (1280., 720.));
     }
 
     #[test]

@@ -7,6 +7,7 @@ mod covers;
 mod credentials;
 mod desktop;
 mod i18n;
+mod identity;
 mod library;
 mod media_cache;
 mod otp;
@@ -25,11 +26,11 @@ use i18n::Language;
 gpui::actions!(musicx, [Quit, Submit]);
 
 use gpui::{
-    App, Bounds, Context, FontWeight, TitlebarOptions, Window, WindowAppearance,
-    WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowOptions, div, prelude::*,
-    px, rgb, rgba, size, svg,
+    App, Context, FontWeight, TitlebarOptions, Window, WindowAppearance,
+    WindowBackgroundAppearance, WindowControlArea, WindowOptions, div, prelude::*, px, rgb, rgba,
+    size,
 };
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 use windows::{
     Foundation::TypedEventHandler,
@@ -100,23 +101,30 @@ fn system_colors(cx: &mut Context<Login>) -> Option<UISettings> {
     Some(settings)
 }
 
+static LOGO: LazyLock<Option<Arc<gpui::RenderImage>>> =
+    LazyLock::new(|| library::decode_image(include_bytes!("../musicx.ico"), 128));
+
 const DESKTOP_TITLE_HEIGHT: f32 = 44.;
+const ACCOUNT_WIDTH: f32 = 46.;
 
 fn titlebar(
     window: &Window,
     dark: bool,
     menu: Option<gpui::Div>,
     search: Option<gpui::AnyElement>,
+    account: Option<gpui::AnyElement>,
 ) -> gpui::Div {
     use WindowControlArea::{Close, Drag, Max, Min};
     let max = window.is_maximized();
     let width = window.viewport_size().width;
     let leading = if menu.is_some() { px(64.) } else { px(0.) };
-    let field = px(360.).min(width - leading - px(146.));
-    // Keep the search outside the draggable hitboxes and clear of all three caption buttons.
-    let left = ((width - field) * 0.5).min(width - field - px(146.));
+    let trailing = px(146. + if account.is_some() { ACCOUNT_WIDTH } else { 0. });
+    let field = px(360.).min(width - leading - trailing);
+    // Keep the search outside the draggable hitboxes and clear of the avatar and caption buttons.
+    let left = ((width - field) * 0.5).min(width - field - trailing);
+    let version = account.is_some() && width - left - field - trailing >= px(64.);
     let drag = || div().h_full().window_control_area(Drag);
-    let brand = menu.is_some() && width >= px(660.);
+    let brand = menu.is_some() && width >= px(720.);
     let start = drag().flex().items_center().when(brand, |d| {
         d.child(
             div()
@@ -153,15 +161,27 @@ fn titlebar(
         .flex()
         .items_center()
         .when_some(menu, |bar, menu| bar.child(menu))
-        .child(if search.is_some() {
-            start.w(left - leading)
-        } else {
-            start.flex_1()
+        .child(start.w(left - leading))
+        .child(match search {
+            Some(search) => div().w(field).child(search),
+            None => drag().w(field),
         })
-        .when_some(search, |bar, search| {
-            bar.child(div().w(field).child(search))
-                .child(drag().flex_1())
-        })
+        .child(
+            drag()
+                .flex()
+                .flex_1()
+                .items_center()
+                .justify_end()
+                .when(version, |d| {
+                    d.pr(px(8.)).child(
+                        div()
+                            .text_size(px(12.))
+                            .opacity(0.3)
+                            .child(env!("CARGO_PKG_VERSION")),
+                    )
+                }),
+        )
+        .children(account)
         .child(control(Min, "\u{e921}"))
         .child(control(Max, if max { "\u{e923}" } else { "\u{e922}" }))
         .child(control(Close, "\u{e8bb}"))
@@ -457,6 +477,10 @@ impl Login {
             self.desktop.dismiss_restriction(cx);
             return;
         }
+        if matches!(self.state, State::SignedIn(_)) {
+            self.search_vk(cx);
+            return;
+        }
         let (auth, qr, image, expires, code) = match &mut self.state {
             State::Otp {
                 auth,
@@ -707,7 +731,8 @@ impl Login {
                         window,
                         dark,
                         Some(self.desktop.title_menu(theme, cx)),
-                        self.desktop.title_search(theme, text, cx),
+                        Some(self.desktop.title_search(theme, text, cx)),
+                        Some(self.desktop.title_account(library, theme, text, cx)),
                     ))
             };
             return desktop.children(self.desktop.restriction_dialog(theme, text, cx));
@@ -744,12 +769,7 @@ impl Login {
             .border_1()
             .border_color(rgba(0x00000015))
             .bg(surface)
-            .child(
-                svg()
-                    .data(include_bytes!("vk.svg"))
-                    .size(px(64.))
-                    .text_color(rgb(0x0077ff)),
-            )
+            .children(LOGO.clone().map(|logo| gpui::img(logo).size(px(64.))))
             .child(
                 div()
                     .mt(px(20.))
@@ -889,23 +909,12 @@ impl Login {
             .text_size(px(14.))
             .line_height(px(20.))
             .text_color(rgb(if dark { 0xffffff } else { 0x191919 }))
-            .child(titlebar(window, dark, None, None).h(px(32.)))
+            .child(titlebar(window, dark, None, None, None).h(px(32.)))
             .child(card)
             .child(
                 div()
                     .flex()
-                    .gap(px(20.))
                     .mt(px(20.))
-                    .child(
-                        link(text.signup)
-                            .id("signup")
-                            .on_click(|_, _, cx| cx.open_url("https://vk.ru/join")),
-                    )
-                    .child(
-                        link(text.help)
-                            .id("help")
-                            .on_click(|_, _, cx| cx.open_url("https://vk.com/support")),
-                    )
                     .child(link(text.switch_to).id("language").on_click(cx.listener(
                         |this, _, _, cx| {
                             this.switch_language();
@@ -1022,12 +1031,13 @@ impl Render for Login {
 fn main() {
     media_cache::init();
     gpui_platform::application().run(|cx: &mut App| {
+        identity::register(cx);
         cx.on_action(|_: &Quit, cx| cx.quit());
         cx.bind_keys([
             gpui::KeyBinding::new("ctrl-q", Quit, None),
             gpui::KeyBinding::new("enter", Submit, Some("Login")),
         ]);
-        let bounds = Bounds::centered(None, size(px(1280.), px(720.)), cx);
+        let desktop = desktop::Desktop::load();
         cx.open_window(
             WindowOptions {
                 titlebar: Some(TitlebarOptions {
@@ -1035,7 +1045,7 @@ fn main() {
                     appears_transparent: true,
                     ..Default::default()
                 }),
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_bounds: Some(desktop.window_bounds(cx)),
                 window_min_size: Some(size(px(420.), px(630.))),
                 window_background: WindowBackgroundAppearance::MicaBackdrop,
                 ..Default::default()
@@ -1049,10 +1059,18 @@ fn main() {
                         cx.notify();
                     })
                     .detach();
+                    cx.observe_window_bounds(window, |view, window, cx| {
+                        // A minimized window does not report whether it was maximized.
+                        if !tray::minimized(window) {
+                            view.remember_window(window.window_bounds(), cx);
+                        }
+                    })
+                    .detach();
+                    cx.on_release(|view, _| view.desktop.flush_prefs()).detach();
                     let focus = cx.focus_handle();
                     window.focus(&focus, cx);
                     Login {
-                        desktop: desktop::Desktop::load(),
+                        desktop,
                         pages: None,
                         language,
                         scramble: None,
@@ -1064,6 +1082,17 @@ fn main() {
                         focus,
                     }
                 });
+                // Rendering stops while the window is minimized, but notifications do not.
+                let mut shown = String::from("MusicX+");
+                window
+                    .observe(&view, cx, move |view, window, cx| {
+                        let title = view.read(cx).desktop.player.window_title();
+                        if title != shown {
+                            window.set_window_title(&title);
+                            shown = title;
+                        }
+                    })
+                    .detach();
                 view.update(cx, |this, cx| this.restore(cx));
                 view
             },
