@@ -779,10 +779,13 @@ impl Desktop {
     pub fn title_menu(&self, t: Theme, cx: &mut Context<Login>) -> Div {
         let slot = div().w(px(64.)).flex().items_center().justify_center();
         if t.narrow {
-            return slot
+            #[cfg(windows)]
+            let slot = slot
                 .h_full()
-                .window_control_area(gpui::WindowControlArea::Drag)
-                .child(icon("\u{e8d6}", 20.).text_color(t.accent));
+                .window_control_area(gpui::WindowControlArea::Drag);
+            #[cfg(target_os = "macos")]
+            let slot = crate::macos::drag_area(slot);
+            return slot.child(icon("\u{e8d6}", 20.).text_color(t.accent));
         }
         slot.child(
             div()
@@ -1229,8 +1232,8 @@ impl Desktop {
         rows.extend(section(
             s.behavior,
             vec![(
-                found(&[s.tray, s.tray_hint]),
-                row("\u{e921}", s.tray, Some(s.tray_hint)).child(toggle(
+                found(&[s.hide_on_close, s.hide_on_close_hint]),
+                row("\u{e921}", s.hide_on_close, Some(s.hide_on_close_hint)).child(toggle(
                     "tray",
                     !self.prefs.quit_on_close,
                     |p| p.quit_on_close = !p.quit_on_close,

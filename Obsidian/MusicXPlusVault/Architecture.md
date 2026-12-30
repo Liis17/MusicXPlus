@@ -23,7 +23,7 @@
 
 ## Клиент на Rust
 
-В `client-rust/` находится одно приложение для Windows и macOS на Rust 1.100+ и GPUI 0.3. Для запуска из этого каталога выполни `cargo run --locked`. В Windows `client-rust/.cargo/run.ps1` копирует результат сборки Cargo в `MusicX+.exe` и запускает его. Сборка не зависит от решения .NET.
+В `client-rust/` находится одно приложение для Windows и macOS на Rust 1.100+ и GPUI 0.3. Для запуска из этого каталога выполни `cargo run --locked`. В Windows `client-rust/.cargo/run.ps1` копирует результат сборки Cargo в `MusicX+.exe` и запускает его. Сборка не зависит от решения .NET. В каталоге клиента rustup выбирает Rust 1.100.0 по `rust-toolchain.toml`. В `gpui-macros` 0.3 используется `str::trim_prefix`, который недоступен в стабильном Rust 1.99.1.
 
 Для локального запуска на Mac из `client-rust/` выполни `./build-macos.sh`, затем `open "target/debug/MusicX+.app"`. Скрипт собирает отладочный пакет со значком из `musicx.ico` и локальной подписью ad hoc. Версия берётся из `Cargo.toml`. На macOS для GPUI включены `font-kit` и `runtime_shaders`. Для нового входа нужны [[Desktop/Startup#Вход по QR в Rust|параметры VK в окружении процесса]]. Если они заданы только в оболочке, из неё можно запустить `"target/debug/MusicX+.app/Contents/MacOS/MusicX+"` напрямую.
 

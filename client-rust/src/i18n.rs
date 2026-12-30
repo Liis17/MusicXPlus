@@ -104,10 +104,10 @@ pub struct Strings {
     pub window_menu: &'static str,
     #[cfg(target_os = "macos")]
     pub minimize: &'static str,
-    pub tray: &'static str,
-    pub tray_hint: &'static str,
-    pub tray_restore: &'static str,
-    pub tray_close: &'static str,
+    pub hide_on_close: &'static str,
+    pub hide_on_close_hint: &'static str,
+    pub show_window: &'static str,
+    pub close_window: &'static str,
     pub on: &'static str,
     pub off: &'static str,
     pub session_save_error: &'static str,
@@ -116,6 +116,14 @@ pub struct Strings {
     pub storage_error: &'static str,
     pub page_error: &'static str,
     pub notice: &'static str,
+}
+
+const fn platform_text(windows: &'static str, macos: &'static str) -> &'static str {
+    if cfg!(target_os = "macos") {
+        macos
+    } else {
+        windows
+    }
 }
 
 const RU: Strings = Strings {
@@ -215,39 +223,27 @@ const RU: Strings = Strings {
     window_menu: "Окно",
     #[cfg(target_os = "macos")]
     minimize: "Свернуть",
-    tray: if cfg!(target_os = "macos") {
-        "Скрывать при закрытии окна"
-    } else {
-        "Сворачивать в трей при закрытии"
-    },
-    tray_hint: if cfg!(target_os = "macos") {
-        "⌘Q завершает MusicX+"
-    } else {
-        "Ctrl+Q полностью закрывает MusicX+"
-    },
-    tray_restore: if cfg!(target_os = "macos") {
-        "Показать MusicX+"
-    } else {
-        "Развернуть"
-    },
-    tray_close: "Закрыть",
+    hide_on_close: platform_text(
+        "Сворачивать в трей при закрытии",
+        "Скрывать при закрытии окна",
+    ),
+    hide_on_close_hint: platform_text("Ctrl+Q полностью закрывает MusicX+", "⌘Q завершает MusicX+"),
+    show_window: platform_text("Развернуть", "Показать MusicX+"),
+    close_window: "Закрыть",
     on: "Вкл.",
     off: "Откл.",
-    session_save_error: if cfg!(target_os = "macos") {
-        "Не удалось сохранить сессию в Связке ключей. При следующем запуске может понадобиться повторный вход."
-    } else {
-        "Windows не сохранила сессию. При следующем запуске может понадобиться повторный вход."
-    },
-    session_read_error: if cfg!(target_os = "macos") {
-        "Не удалось прочитать сессию из Связки ключей. Повторите попытку или войдите заново."
-    } else {
-        "Не удалось прочитать сессию из хранилища Windows. Повторите попытку или войдите заново."
-    },
-    session_clear_error: if cfg!(target_os = "macos") {
-        "Не удалось удалить сессию из Связки ключей. Повторите выход."
-    } else {
-        "Windows не удалось удалить сохранённую сессию. Повторите выход."
-    },
+    session_save_error: platform_text(
+        "Windows не сохранила сессию. При следующем запуске может понадобиться повторный вход.",
+        "Не удалось сохранить сессию в Связке ключей. При следующем запуске может понадобиться повторный вход.",
+    ),
+    session_read_error: platform_text(
+        "Не удалось прочитать сессию из хранилища Windows. Повторите попытку или войдите заново.",
+        "Не удалось прочитать сессию из Связки ключей. Повторите попытку или войдите заново.",
+    ),
+    session_clear_error: platform_text(
+        "Windows не удалось удалить сохранённую сессию. Повторите выход.",
+        "Не удалось удалить сессию из Связки ключей. Повторите выход.",
+    ),
     storage_error: "Не удалось сохранить изменения на диске.",
     page_error: "Не удалось загрузить следующую страницу.",
     notice: "Music X и MusicX+ не связаны с компанией VK и не одобрены ею.",
@@ -350,39 +346,24 @@ const EN: Strings = Strings {
     window_menu: "Window",
     #[cfg(target_os = "macos")]
     minimize: "Minimize",
-    tray: if cfg!(target_os = "macos") {
-        "Hide when closing the window"
-    } else {
-        "Minimize to tray on close"
-    },
-    tray_hint: if cfg!(target_os = "macos") {
-        "⌘Q quits MusicX+"
-    } else {
-        "Ctrl+Q quits MusicX+"
-    },
-    tray_restore: if cfg!(target_os = "macos") {
-        "Show MusicX+"
-    } else {
-        "Restore"
-    },
-    tray_close: "Close",
+    hide_on_close: platform_text("Minimize to tray on close", "Hide when closing the window"),
+    hide_on_close_hint: platform_text("Ctrl+Q quits MusicX+", "⌘Q quits MusicX+"),
+    show_window: platform_text("Restore", "Show MusicX+"),
+    close_window: "Close",
     on: "On",
     off: "Off",
-    session_save_error: if cfg!(target_os = "macos") {
-        "Could not save the session to Keychain. You may need to sign in again on restart."
-    } else {
-        "Windows could not save the session. You may need to sign in again on restart."
-    },
-    session_read_error: if cfg!(target_os = "macos") {
-        "Could not read the session from Keychain. Try again or sign in again."
-    } else {
-        "Could not read the session from Windows. Try again or sign in again."
-    },
-    session_clear_error: if cfg!(target_os = "macos") {
-        "Could not remove the session from Keychain. Try signing out again."
-    } else {
-        "Could not remove the saved session from Windows. Try signing out again."
-    },
+    session_save_error: platform_text(
+        "Windows could not save the session. You may need to sign in again on restart.",
+        "Could not save the session to Keychain. You may need to sign in again on restart.",
+    ),
+    session_read_error: platform_text(
+        "Could not read the session from Windows. Try again or sign in again.",
+        "Could not read the session from Keychain. Try again or sign in again.",
+    ),
+    session_clear_error: platform_text(
+        "Could not remove the saved session from Windows. Try signing out again.",
+        "Could not remove the session from Keychain. Try signing out again.",
+    ),
     storage_error: "Could not save changes to disk.",
     page_error: "Could not load the next page.",
     notice: "Music X and MusicX+ are not affiliated with or endorsed by VK.",

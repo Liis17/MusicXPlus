@@ -46,17 +46,16 @@ pub fn menus(language: Language, cx: &App) {
         ]),
         Menu::new(s.window_menu).items([
             MenuItem::action(s.minimize, Minimize),
-            MenuItem::action(s.tray_close, Close),
+            MenuItem::action(s.close_window, Close),
             MenuItem::Separator,
-            MenuItem::action(s.tray_restore, Show),
+            MenuItem::action(s.show_window, Show),
         ]),
     ]);
-    cx.set_dock_menu(vec![MenuItem::action(s.tray_restore, Show)]);
+    cx.set_dock_menu(vec![MenuItem::action(s.show_window, Show)]);
 }
 
-fn drag_area() -> Div {
-    div()
-        .h_full()
+pub fn drag_area(area: Div) -> Div {
+    area.h_full()
         .on_mouse_down(MouseButton::Left, |event, window, _| {
             if event.click_count == 2 {
                 window.titlebar_double_click();
@@ -83,19 +82,19 @@ pub fn titlebar(
         .h(px(DESKTOP_TITLE_HEIGHT))
         .flex()
         .items_center()
-        .child(drag_area().w(buttons));
+        .child(drag_area(div()).w(buttons));
     let Some(search) = search else {
-        return bar.child(drag_area().flex_1());
+        return bar.child(drag_area(div()).flex_1());
     };
     let width = window.viewport_size().width;
     let leading = buttons + px(64.);
     let field = px(360.).min(width - leading - px(ACCOUNT_WIDTH + 12.));
     let left = ((width - field) * 0.5).max(leading);
     bar.children(menu)
-        .child(drag_area().w(left - leading))
+        .child(drag_area(div()).w(left - leading))
         .child(div().w(field).child(search))
         .child(
-            drag_area()
+            drag_area(div())
                 .flex_1()
                 .flex()
                 .items_center()

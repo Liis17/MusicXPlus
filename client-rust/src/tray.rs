@@ -95,8 +95,8 @@ fn create_menu(language: Language) -> windows::core::Result<Owned<HMENU>> {
     let text = language.strings();
     unsafe {
         let menu = Owned::new(CreatePopupMenu()?);
-        AppendMenuW(*menu, MF_STRING, RESTORE, &HSTRING::from(text.tray_restore))?;
-        AppendMenuW(*menu, MF_STRING, CLOSE, &HSTRING::from(text.tray_close))?;
+        AppendMenuW(*menu, MF_STRING, RESTORE, &HSTRING::from(text.show_window))?;
+        AppendMenuW(*menu, MF_STRING, CLOSE, &HSTRING::from(text.close_window))?;
         Ok(menu)
     }
 }
