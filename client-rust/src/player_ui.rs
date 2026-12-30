@@ -7,7 +7,8 @@ use crate::{
     player::{Failure, Phase, PlayFrom},
 };
 use gpui::{
-    Bounds, HitboxBehavior, MouseButton, MouseDownEvent, RenderImage, canvas, fill, point, size,
+    Bounds, HitboxBehavior, MouseButton, MouseDownEvent, ObjectFit, RenderImage, canvas, fill,
+    point, size,
 };
 use std::{cell::Cell, rc::Rc, sync::Arc};
 
@@ -70,9 +71,10 @@ impl TrackSlide {
             return;
         }
         let old = std::mem::replace(&mut self.shown, track.cloned());
+        // Move the way the listener skips: right for next, left for previous.
         self.old = animated.then_some((old, self.entry.value));
         self.entry
-            .begin(if backwards { -1. } else { 1. }, 0., animated);
+            .begin(if backwards { 1. } else { -1. }, 0., animated);
     }
 
     pub(super) fn advance(&mut self, now: Instant) -> bool {
@@ -489,33 +491,55 @@ impl Desktop {
         }))
     }
 
+    // gpui clips children to a plain rectangle. Size each cover to its visible part
+    // instead, so the corners stay round while it slides through the slot.
     fn mini_artwork(
         &self,
         track: Option<&Track>,
+        offset: f32,
         side: f32,
         lib: &Library,
         t: Theme,
         cx: &mut Context<Login>,
-    ) -> gpui::AnyElement {
-        let Some(track) = track else {
-            return div()
+    ) -> Div {
+        let width = px(side * (1. - offset.abs()));
+        let hidden = px(side * offset.min(0.));
+        let art = if let Some(track) = track {
+            if let Some(image) = self.mini_cover(track, lib, cx) {
+                div().h(px(side)).child(
+                    canvas(
+                        |_, _, _| (),
+                        move |bounds, _, window, _| {
+                            let slot = Bounds::new(
+                                bounds.origin + point(hidden, px(0.)),
+                                size(px(side), px(side)),
+                            );
+                            let whole = ObjectFit::Contain.get_bounds(slot, image.size(0));
+                            let _ =
+                                window.paint_image(bounds, whole, px(5.).into(), image, 0, false);
+                        },
+                    )
+                    .size_full(),
+                )
+            } else {
+                cover_at(track.cover_name(), false, side).overflow_hidden()
+            }
+        } else {
+            div()
                 .flex()
-                .size(px(side))
+                .h(px(side))
                 .rounded(px(5.))
                 .items_center()
                 .justify_center()
+                .overflow_hidden()
                 .bg(t.card)
                 .text_color(t.muted)
                 .child(icon("\u{e8d6}", 21.))
-                .into_any_element();
         };
-        match self.mini_cover(track, lib, cx) {
-            Some(image) => gpui::img(image)
-                .size(px(side))
-                .rounded(px(5.))
-                .into_any_element(),
-            None => cover_at(track.cover_name(), false, side).into_any_element(),
-        }
+        art.absolute()
+            .top_0()
+            .left(px(side * offset.max(0.)))
+            .w(width)
     }
 
     fn mini_cover(
@@ -571,22 +595,18 @@ impl Desktop {
                         .child(detail),
                 )
         };
-        let layer = |offset: f32, distance: f32| {
+        // Fade the old lines out before the new ones appear, so they never overlap.
+        let line = |offset: f32| {
             div()
                 .absolute()
                 .top_0()
-                .left(px(offset * distance))
+                .left(px(offset * 32.))
                 .size_full()
                 .flex()
                 .items_center()
+                .opacity((1. - 2. * offset.abs()).max(0.))
         };
-        // Fade the old lines out before the new ones appear, so they never overlap.
-        let line = |offset: f32| layer(offset, 32.).opacity((1. - 2. * offset.abs()).max(0.));
-        let mut art = div()
-            .relative()
-            .size(px(side))
-            .flex_shrink_0()
-            .overflow_hidden();
+        let mut art = div().relative().size(px(side)).flex_shrink_0();
         let mut lines = div()
             .relative()
             .h(px(side))
@@ -595,7 +615,7 @@ impl Desktop {
             .overflow_hidden();
         if let Some((track, offset)) = slide.leaving() {
             let track = track.as_ref();
-            art = art.child(layer(offset, side).child(self.mini_artwork(track, side, lib, t, cx)));
+            art = art.child(self.mini_artwork(track, offset, side, lib, t, cx));
             lines = lines.child(line(offset).child(text(track, true).flex_1().min_w_0()));
         }
         let current = q.current();
@@ -605,9 +625,7 @@ impl Desktop {
             .items_center()
             .min_w_0()
             .gap(px(if t.small { 10. } else { 14. }))
-            .child(
-                art.child(layer(offset, side).child(self.mini_artwork(current, side, lib, t, cx))),
-            )
+            .child(art.child(self.mini_artwork(current, offset, side, lib, t, cx)))
             .child(lines.child(line(offset).child(text(current, false).flex_1().min_w_0())))
     }
 
@@ -705,7 +723,7 @@ mod tests {
         let mut slide = TrackSlide::default();
         let mut first = track(1);
         slide.follow(Some(&first), false, true);
-        assert_eq!(slide.offset(), 1.);
+        assert_eq!(slide.offset(), -1.);
         assert!(!slide.advance(Instant::now() + Duration::from_secs(1)));
         assert!(slide.leaving().is_none() && slide.offset() == 0.);
 
@@ -714,7 +732,7 @@ mod tests {
         assert!(!slide.moving());
 
         slide.follow(Some(&track(2)), true, true);
-        assert_eq!(slide.offset(), -1.);
+        assert_eq!(slide.offset(), 1.);
         let (old, offset) = slide.leaving().unwrap();
         assert!(old.as_ref().unwrap().id == Some(1) && offset == 0.);
     }
@@ -726,7 +744,7 @@ mod tests {
         let start = slide.entry.start.unwrap().0;
         assert!(slide.advance(start + Duration::from_millis(80)));
         let visible = slide.offset();
-        assert!(visible > 0. && visible < 1.);
+        assert!(visible < 0. && visible > -1.);
         slide.follow(Some(&track(2)), false, true);
         assert_eq!(slide.leaving().unwrap().1, visible);
         assert!(!slide.advance(Instant::now() + Duration::from_secs(1)));
