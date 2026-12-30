@@ -1144,7 +1144,14 @@ fn main() {
             move |window, cx| {
                 let language = Language::load();
                 #[cfg(windows)]
-                tray::install(window, language);
+                {
+                    tray::install(window, language);
+                    cx.on_app_quit(|_| {
+                        tray::remove();
+                        async {}
+                    })
+                    .detach();
+                }
                 #[cfg(windows)]
                 if in_tray {
                     let (show, shown) = async_channel::bounded(1);

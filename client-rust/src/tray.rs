@@ -13,8 +13,9 @@ use windows::{
         UI::{
             Input::KeyboardAndMouse::{GetKeyState, VK_SHIFT},
             Shell::{
-                DefSubclassProc, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_SETFOCUS,
-                NOTIFYICONDATAW, RemoveWindowSubclass, SetWindowSubclass, Shell_NotifyIconW,
+                DefSubclassProc, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
+                NIM_SETFOCUS, NOTIFYICONDATAW, RemoveWindowSubclass, SetWindowSubclass,
+                Shell_NotifyIconW,
             },
             WindowsAndMessaging::{
                 AppendMenuW, CreateIcon, CreatePopupMenu, GetCursorPos, GetSystemMetrics, HICON,
@@ -36,6 +37,7 @@ const CLOSE: usize = 2;
 
 thread_local! {
     pub static MENU_LANGUAGE: Cell<Language> = const { Cell::new(Language::Russian) };
+    static WINDOW: Cell<Option<HWND>> = const { Cell::new(None) };
     // GPUI has to show a window that was created hidden, it applies the saved size then.
     static FIRST_SHOW: RefCell<Option<Sender<()>>> = const { RefCell::new(None) };
 }
@@ -51,9 +53,11 @@ pub enum IconStyle {
 impl IconStyle {
     pub const ALL: [Self; 3] = [Self::Color, Self::White, Self::Black];
 
-    // The icon exists only while the window is hidden and is drawn with this style then.
     pub fn apply(self) {
         ICON_STYLE.store(self as u8, Ordering::Relaxed);
+        if let Some(hwnd) = WINDOW.get() {
+            let _ = put(hwnd);
+        }
     }
 }
 
@@ -74,7 +78,7 @@ pub fn hidden(window: &gpui::Window) -> bool {
 
 // Return false if Explorer rejected the icon and the window has to be shown at once.
 pub fn start_hidden(window: &gpui::Window, show: Sender<()>) -> bool {
-    let added = hwnd(window).is_some_and(|hwnd| add(hwnd).is_ok());
+    let added = hwnd(window).is_some_and(|hwnd| put(hwnd).is_ok());
     if added {
         FIRST_SHOW.set(Some(show));
     }
@@ -90,6 +94,17 @@ pub fn install(window: &gpui::Window, language: Language) {
     unsafe {
         let recreated = RegisterWindowMessageW(w!("TaskbarCreated"));
         let _ = SetWindowSubclass(hwnd, Some(messages), 1, recreated as usize);
+    }
+    WINDOW.set(Some(hwnd));
+    let _ = put(hwnd);
+}
+
+// Quitting ends the process before the window gets WM_NCDESTROY.
+pub fn remove() {
+    if let Some(hwnd) = WINDOW.take() {
+        unsafe {
+            let _ = Shell_NotifyIconW(NIM_DELETE, &icon(hwnd));
+        }
     }
 }
 
@@ -128,7 +143,8 @@ fn flat_icon(shade: u8) -> Option<Owned<HICON>> {
     }
 }
 
-fn add(hwnd: HWND) -> windows::core::Result<()> {
+// Add the icon or redraw the existing one. Explorer forgets it after a restart.
+fn put(hwnd: HWND) -> windows::core::Result<()> {
     let mut data = icon(hwnd);
     data.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     data.uCallbackMessage = TRAY_CLICK;
@@ -146,13 +162,15 @@ fn add(hwnd: HWND) -> windows::core::Result<()> {
             Some(icon) => **icon,
             None => LoadIconW(Some(GetModuleHandleW(None)?.into()), PCWSTR(1 as _))?,
         };
+        if Shell_NotifyIconW(NIM_MODIFY, &data).as_bool() {
+            return Ok(());
+        }
         Shell_NotifyIconW(NIM_ADD, &data).ok()
     }
 }
 
 fn restore(hwnd: HWND) {
     unsafe {
-        let _ = Shell_NotifyIconW(NIM_DELETE, &icon(hwnd));
         if let Some(show) = FIRST_SHOW.take() {
             let _ = show.try_send(());
             return;
@@ -196,8 +214,8 @@ fn show_menu(hwnd: HWND) -> windows::core::Result<()> {
         let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
         match command.0 as usize {
             RESTORE => restore(hwnd),
-            // The hidden window passes WM_CLOSE through to GPUI.
-            CLOSE => PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0))?,
+            // The marker closes a visible window too instead of hiding it.
+            CLOSE => PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(CLOSE), LPARAM(0))?,
             _ => {
                 let _ = Shell_NotifyIconW(NIM_SETFOCUS, &icon(hwnd));
             }
@@ -218,10 +236,11 @@ unsafe extern "system" fn messages(
     unsafe {
         match msg {
             WM_CLOSE
-                if IsWindowVisible(hwnd).as_bool()
+                if wp.0 != CLOSE
+                    && IsWindowVisible(hwnd).as_bool()
                     && crate::desktop::HIDE_ON_CLOSE.load(Ordering::Relaxed)
                     && GetKeyState(VK_SHIFT.0 as i32) >= 0
-                    && add(hwnd).is_ok() =>
+                    && put(hwnd).is_ok() =>
             {
                 let _ = ShowWindow(hwnd, SW_HIDE);
                 return LRESULT(0);
@@ -242,8 +261,8 @@ unsafe extern "system" fn messages(
             }
             _ if msg != 0
                 && msg as usize == recreated
-                && !IsWindowVisible(hwnd).as_bool()
-                && add(hwnd).is_err() =>
+                && put(hwnd).is_err()
+                && !IsWindowVisible(hwnd).as_bool() =>
             {
                 restore(hwnd);
             }
