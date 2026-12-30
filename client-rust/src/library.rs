@@ -386,7 +386,13 @@ impl Library {
             Some(copy) => Change::Remove(copy),
             // An upload of the user has no other original to add again.
             None if u64::try_from(origin.0) == Ok(self.user_id) => Change::Restore(origin),
-            None => Change::Add(origin),
+            // Another user's copy is added by its own ID, the way Music-M does it.
+            None => Change::Add(
+                track
+                    .key()
+                    .filter(|(owner, _)| u64::try_from(*owner) != Ok(self.user_id))
+                    .unwrap_or(origin),
+            ),
         }
     }
 
@@ -844,13 +850,16 @@ pub fn restriction_popup(
     )?)
 }
 
-// Returns the track ID in the library of the user.
+// Returns the track ID in the library of the user, or None if VK made the change
+// but the new copy could not be found.
 pub fn change(
     client: &Client,
     session: &crate::auth::Session,
     lang: &str,
+    user: u64,
     change: Change,
-) -> Result<i64, Error> {
+    track: &Track,
+) -> Result<Option<i64>, Error> {
     let result = response(request(
         client,
         &session.access_token,
@@ -859,9 +868,30 @@ pub fn change(
         Method::Change(change),
     )?)?;
     match change {
-        Change::Add(_) => result.as_i64().ok_or(Error::InvalidResponse),
-        Change::Restore((_, id)) | Change::Remove((_, id)) => Ok(id),
+        // Any answer without an error means the track is added. Failing here would
+        // invite another click, or a renewal would repeat the request, and add it twice.
+        Change::Add(key) => Ok(result.as_i64().or_else(|| {
+            let source = &TrackSource::Library;
+            let (rows, _) = track_page(client, session, lang, user, source, 0).ok()?;
+            new_copy(&rows, key, track)
+        })),
+        Change::Restore((_, id)) | Change::Remove((_, id)) => Ok(Some(id)),
     }
+}
+
+// VK puts a new copy first, but does not always name its original.
+fn new_copy(rows: &[Track], added: (i64, i64), track: &Track) -> Option<i64> {
+    let original = |t: &&Track| {
+        t.release_key
+            .is_some_and(|key| key == added || Some(key) == track.origin())
+    };
+    rows.iter()
+        .find(original)
+        .or_else(|| {
+            rows.first()
+                .filter(|t| t.title == track.title && t.artist == track.artist)
+        })?
+        .id
 }
 
 fn parse_tracks(body: serde_json::Value) -> Result<Arc<Vec<Track>>, Error> {
@@ -1092,6 +1122,43 @@ mod tests {
         lib.next = Some(250);
         lib.apply(Change::Remove((42, 9)), 9, &playing[0]);
         assert_eq!(lib.total, Some(2));
+    }
+
+    #[test]
+    fn a_new_copy_is_found_when_vk_does_not_return_its_id() {
+        let rows = parse_tracks(json!({"response":{"items":[
+            {"artist":"A","title":"Upload","owner_id":42,"id":9},
+            {"artist":"A","title":"Release","owner_id":42,"id":8,"release_audio_id":"-20_5"},
+            {"artist":"A","title":"Old","owner_id":42,"id":7}
+        ]}}))
+        .unwrap();
+        let track = |title: &str, release: Option<&str>| {
+            parse_track(json!({
+                "artist":"A","title":title,"owner_id":77,"id":3,"release_audio_id":release
+            }))
+            .unwrap()
+        };
+        let find = |t: Track| new_copy(&rows, (77, 3), &t);
+        assert_eq!(find(track("Renamed", Some("-20_5"))), Some(8));
+        assert_eq!(find(track("Upload", None)), Some(9));
+        assert_eq!(find(track("Old", None)), None);
+
+        let lib = Library {
+            cached: None,
+            client: Client::new(),
+            user_id: 42,
+            name: String::new(),
+            avatar: None,
+            total: Some(0),
+            tracks: Ok(Arc::default()),
+            next: None,
+            page_error: None,
+        };
+        let shared = track("Release", Some("-20_5"));
+        assert_eq!(
+            lib.toggle(&shared, shared.origin().unwrap()),
+            Change::Add((77, 3))
+        );
     }
 
     #[test]

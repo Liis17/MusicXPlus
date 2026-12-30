@@ -39,9 +39,10 @@ impl Login {
         likes.error = None;
         let (client, user, lang) = (lib.client.clone(), lib.user_id, self.language.code());
         cx.spawn(async move |view, cx| {
+            let copy = track.clone();
             let result = renewal::execute(
                 session,
-                move |session| library::change(&client, session, lang, change),
+                move |session| library::change(&client, session, lang, user, change, &copy),
                 |updated| {
                     view.update(cx, |this, cx| this.remember(updated, cx))
                         .map_err(|_| library::Error::Unavailable)
@@ -57,9 +58,14 @@ impl Login {
                     return false;
                 }
                 let likes = &mut this.desktop.likes;
-                likes.pending.remove(&origin);
+                // Without the ID of the copy the like stays shown as is. Another click
+                // would add the track twice.
+                if !matches!(result, Ok(None)) {
+                    likes.pending.remove(&origin);
+                }
                 let failed = match result {
-                    Ok(id) => {
+                    Ok(None) => false,
+                    Ok(Some(id)) => {
                         lib.apply(change, id, &track);
                         Self::save_library(lib, cx);
                         false
@@ -112,9 +118,17 @@ impl Desktop {
 
     pub(super) fn like_error(&self, track: &Track, s: &Strings) -> Option<String> {
         let (key, error) = self.likes.error?;
-        (track.origin() == Some(key)).then(|| match error {
-            library::Error::Vk(code) => format!("{} (VK {code})", s.like_error),
-            _ => s.like_error.to_owned(),
+        (track.origin() == Some(key)).then(|| {
+            let reason = match error {
+                library::Error::Vk(code) => format!("VK {code}"),
+                library::Error::InvalidToken => "VK 5".into(),
+                library::Error::ExpiredToken => "VK 1117".into(),
+                library::Error::Http(code) => format!("HTTP {code}"),
+                library::Error::InvalidResponse => "JSON".into(),
+                library::Error::Timeout => "timeout".into(),
+                library::Error::Unavailable => "offline".into(),
+            };
+            format!("{} ({reason})", s.like_error)
         })
     }
 }
