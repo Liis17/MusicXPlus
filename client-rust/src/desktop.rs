@@ -34,6 +34,7 @@ enum Page {
     Queue,
     Profile,
     Settings,
+    Search,
 }
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
 enum Tab {
@@ -112,6 +113,14 @@ impl Navigation {
     fn end_drag(&mut self) {
         self.search.selecting = false;
         self.scroll.end_drag();
+    }
+
+    fn search_changed(&mut self) {
+        self.language_menu = false;
+        // Results from VK stay in place until the next request.
+        if self.page != Page::Search {
+            self.scroll = Default::default();
+        }
     }
 }
 #[derive(Default)]
@@ -272,11 +281,16 @@ impl Desktop {
     }
 
     pub fn reveal_queue_track(&self) {
-        if self.nav.page == Page::Queue && self.player.queue.current().is_some() {
+        if self.nav.page == Page::Queue
+            && let Some(row) = self
+                .queue_rows()
+                .iter()
+                .position(|row| row.count == self.player.queue.cursor + 1)
+        {
             self.nav
                 .scroll
                 .handle
-                .scroll_to_item(self.player.queue.cursor, gpui::ScrollStrategy::Nearest);
+                .scroll_to_item(row, gpui::ScrollStrategy::Nearest);
         }
     }
 
@@ -326,7 +340,11 @@ impl Desktop {
             cx.notify();
             return;
         }
-        if self.nav.page == Page::Queue && event.keystroke.key == "escape" {
+        if self.nav.page == Page::Queue
+            && event.keystroke.key == "escape"
+            && !self.nav.search.active
+            && self.nav.search.text.is_empty()
+        {
             self.toggle_queue();
             cx.notify();
             return;
@@ -344,10 +362,7 @@ impl Desktop {
                 cx.notify();
                 return;
             }
-        } else if k.modifiers.control
-            && k.key == "f"
-            && matches!(n.page, Page::Music | Page::ForYou)
-        {
+        } else if k.modifiers.control && k.key == "f" {
             n.search.select_all();
         } else if n.search.active {
             n.search.key(event, cx);
@@ -355,7 +370,7 @@ impl Desktop {
             return;
         }
         if n.search.text != old {
-            n.scroll = Default::default();
+            n.search_changed();
         }
         cx.notify();
     }
@@ -543,9 +558,10 @@ impl Desktop {
             Page::Queue => s.queue,
             Page::Profile => s.profile,
             Page::Settings => s.app,
+            Page::Search => s.search_page,
         };
         let queue = self.nav.page == Page::Queue;
-        let music = matches!(self.nav.page, Page::Music | Page::ForYou | Page::Queue);
+        let music = !matches!(self.nav.page, Page::Profile | Page::Settings);
         let inset = px(if t.small { 12. } else { 32. });
         let header = div()
             .flex()
@@ -867,20 +883,16 @@ impl Desktop {
             .into_any_element()
     }
 
-    pub fn title_search(
-        &self,
-        t: Theme,
-        s: &Strings,
-        cx: &mut Context<Login>,
-    ) -> Option<gpui::AnyElement> {
-        if !matches!(self.nav.page, Page::Music | Page::ForYou) {
-            return None;
-        }
-        Some(self.search(t, s, cx).into_any_element())
-    }
-
-    fn search(&self, t: Theme, s: &Strings, cx: &mut Context<Login>) -> gpui::Stateful<Div> {
+    pub fn title_search(&self, t: Theme, s: &Strings, cx: &mut Context<Login>) -> gpui::AnyElement {
         let active = self.nav.search.active;
+        let hint = match self.nav.page {
+            Page::Music => s.search,
+            Page::ForYou => s.search_similar,
+            Page::Queue => s.search_queue,
+            Page::Profile => s.search_profile,
+            Page::Settings => s.search_settings,
+            Page::Search => s.search_vk,
+        };
         div()
             .id("search")
             .flex()
@@ -914,7 +926,7 @@ impl Desktop {
                                 .truncate()
                                 .when(active, |hint| hint.pl(px(4.)))
                                 .text_color(t.muted)
-                                .child(t.label(s.search)),
+                                .child(t.label(hint)),
                         )
                     })
                     .child(self.nav.search.editor(t.accent)),
@@ -928,8 +940,8 @@ impl Desktop {
                         .id("clear")
                         .cursor_pointer()
                         .on_click(cx.listener(|a, _, _, cx| {
-                            a.desktop.nav.scroll = Default::default();
                             a.desktop.nav.search = Default::default();
+                            a.desktop.nav.search_changed();
                             a.desktop.nav.search.active = true;
                             cx.notify();
                         })),
@@ -949,6 +961,7 @@ impl Desktop {
                     cx.notify();
                 }),
             )
+            .into_any_element()
     }
 }
 
@@ -961,12 +974,23 @@ impl Desktop {
         cx: &mut Context<Login>,
     ) -> gpui::Stateful<Div> {
         let s = lang.strings();
-        let section = |name| {
-            div()
-                .mt(px(16.))
-                .mb(px(4.))
-                .font_weight(FontWeight::SEMIBOLD)
-                .child(t.label(name))
+        let query = self.nav.search.text.trim().to_lowercase();
+        let found = |texts: &[&str]| texts.iter().any(|v| v.to_lowercase().contains(&query));
+        // Keep the matching rows. A match in the section name keeps all of them.
+        let section = |name: &'static str, rows: Vec<(bool, Div)>| {
+            let all = found(&[name]);
+            let rows: Vec<_> = rows
+                .into_iter()
+                .filter_map(|(hit, row)| (all || hit).then_some(row))
+                .collect();
+            let title = (!rows.is_empty()).then(|| {
+                div()
+                    .mt(px(16.))
+                    .mb(px(4.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(t.label(name))
+            });
+            title.into_iter().chain(rows).collect::<Vec<_>>()
         };
         let row = |glyph, title, description: Option<&'static str>| {
             div()
@@ -1038,7 +1062,34 @@ impl Desktop {
             .overflow_y_scroll()
             .child(div().h(px(1.)));
         let stack = div().flex().flex_col().gap(px(4.));
+        let nothing = || {
+            div()
+                .mt(px(16.))
+                .text_color(t.muted)
+                .child(t.label(s.no_results))
+        };
         if self.nav.page == Page::Profile {
+            let account = section(
+                s.account,
+                vec![
+                    (
+                        found(&[s.tracks, s.refresh]),
+                        row("\u{e8d6}", s.tracks, None)
+                            .when_some(lib.total, |d, n| d.child(n.to_string()))
+                            .child(t.button(s.refresh).id("update").on_click(cx.listener(
+                                |a, _, _, cx| a.prepare(crate::library::Refresh::Full, cx),
+                            ))),
+                    ),
+                    (
+                        found(&[s.local, s.logout]),
+                        row("\u{e8ac}", s.account, Some(s.local)).child(
+                            t.button(s.logout)
+                                .id("logout")
+                                .on_click(cx.listener(|a, _, _, cx| a.logout(cx))),
+                        ),
+                    ),
+                ],
+            );
             return container.child(
                 stack
                     .child(
@@ -1067,21 +1118,8 @@ impl Desktop {
                                     ),
                             ),
                     )
-                    .child(section(s.account))
-                    .child(
-                        row("\u{e8d6}", s.tracks, None)
-                            .when_some(lib.total, |d, n| d.child(n.to_string()))
-                            .child(t.button(s.refresh).id("update").on_click(cx.listener(
-                                |a, _, _, cx| a.prepare(crate::library::Refresh::Full, cx),
-                            ))),
-                    )
-                    .child(
-                        row("\u{e8ac}", s.account, Some(s.local)).child(
-                            t.button(s.logout)
-                                .id("logout")
-                                .on_click(cx.listener(|a, _, _, cx| a.logout(cx))),
-                        ),
-                    ),
+                    .when(account.is_empty(), |d| d.child(nothing()))
+                    .children(account),
             );
         }
         let language_name = |lang| {
@@ -1143,36 +1181,58 @@ impl Desktop {
                         })),
                 ))
             });
-        container.child(
-            stack
-                .child(section(s.appearance))
-                .child(row("\u{e774}", s.language, None).child(menu))
-                .child(
+        let mut rows = section(
+            s.appearance,
+            vec![
+                (
+                    found(&[
+                        s.language,
+                        language_name(Language::Russian),
+                        language_name(Language::English),
+                    ]),
+                    row("\u{e774}", s.language, None).child(menu),
+                ),
+                (
+                    found(&[s.compact, s.compact_hint]),
                     row("\u{e8fd}", s.compact, Some(s.compact_hint)).child(toggle(
                         "compact",
                         self.prefs.compact,
                         |p| p.compact = !p.compact,
                     )),
-                )
-                .child(
+                ),
+                (
+                    found(&[s.animations, s.animations_hint]),
                     row("\u{e790}", s.animations, Some(s.animations_hint)).child(toggle(
                         "animations",
                         self.animations(),
                         |p| p.disable_animations = !p.disable_animations,
                     )),
-                )
-                .child(section(s.behavior))
-                .child(row("\u{e921}", s.tray, Some(s.tray_hint)).child(toggle(
+                ),
+            ],
+        );
+        rows.extend(section(
+            s.behavior,
+            vec![(
+                found(&[s.tray, s.tray_hint]),
+                row("\u{e921}", s.tray, Some(s.tray_hint)).child(toggle(
                     "tray",
                     !self.prefs.quit_on_close,
                     |p| p.quit_on_close = !p.quit_on_close,
-                )))
-                .child(
-                    div()
-                        .mt(px(16.))
-                        .text_color(t.muted)
-                        .child(concat!("MusicX+  ", env!("CARGO_PKG_VERSION"))),
-                ),
+                )),
+            )],
+        ));
+        container.child(
+            stack
+                .when(rows.is_empty(), |d| d.child(nothing()))
+                .children(rows)
+                .when(query.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .mt(px(16.))
+                            .text_color(t.muted)
+                            .child(concat!("MusicX+  ", env!("CARGO_PKG_VERSION"))),
+                    )
+                }),
         )
     }
 }
@@ -1194,31 +1254,62 @@ fn group(track: &Track, tab: Tab) -> Option<(String, String)> {
 }
 struct Row {
     index: usize,
+    // Tracks in a collection, or the position in the queue.
     count: usize,
 }
+
+fn matches(track: &Track, query: &str) -> bool {
+    if query.is_empty() {
+        return true;
+    }
+    [
+        Some(&track.title),
+        Some(&track.artist),
+        track.album.as_ref().and_then(|a| a.title.as_ref()),
+    ]
+    .into_iter()
+    .flatten()
+    .any(|v| v.to_lowercase().contains(query))
+}
+
 impl Desktop {
+    // Only these pages list the tracks being filtered. On the others the text describes
+    // settings, queue entries or a request to VK, and must not limit what gets played.
+    fn list_filter(&self) -> String {
+        if matches!(self.nav.page, Page::Music | Page::ForYou) {
+            self.nav.search.text.trim().to_lowercase()
+        } else {
+            String::new()
+        }
+    }
+
+    fn queue_rows(&self) -> Vec<Row> {
+        let query = self.nav.search.text.trim().to_lowercase();
+        let q = &self.player.queue;
+        q.order
+            .iter()
+            .enumerate()
+            .filter(|(_, index)| matches(&q.tracks[**index], &query))
+            .map(|(position, &index)| Row {
+                index,
+                count: position + 1,
+            })
+            .collect()
+    }
+
     fn rows(&self, tracks: &[Track]) -> Vec<Row> {
         self.collect_rows(tracks, true)
     }
 
     fn collect_rows(&self, tracks: &[Track], group_results: bool) -> Vec<Row> {
         let n = &self.nav;
-        let query = n.search.text.trim().to_lowercase();
+        let query = self.list_filter();
         let mut rows = Vec::new();
         let mut groups = BTreeMap::new();
         let local_group =
             !self.remote_tracks() && n.tab != Tab::Tracks && (group_results || n.group.is_some());
         for (index, track) in tracks.iter().enumerate() {
-            if !query.is_empty()
-                && ![
-                    Some(&track.title),
-                    Some(&track.artist),
-                    track.album.as_ref().and_then(|a| a.title.as_ref()),
-                ]
-                .into_iter()
-                .flatten()
-                .any(|v| v.to_lowercase().contains(&query))
-            {
+            if !matches(track, &query) {
                 continue;
             }
             if local_group {
@@ -1439,7 +1530,7 @@ impl Desktop {
         };
         let grid = tab != Tab::Tracks && n.group.is_none();
         let playlists = tab == Tab::Playlists && grid;
-        if n.page == Page::ForYou {
+        if matches!(n.page, Page::ForYou | Page::Search) {
             if self.catalog.based_on.is_empty() {
                 return body.child(pane.child(center(s.select_track)));
             }
@@ -1450,7 +1541,11 @@ impl Desktop {
                     .mb(px(18.))
                     .pr(px(16.))
                     .text_color(t.muted)
-                    .child(t.label(s.similar_to))
+                    .child(t.label(if n.page == Page::Search {
+                        s.results_for
+                    } else {
+                        s.similar_to
+                    }))
                     .child(
                         div()
                             .truncate()
@@ -1542,19 +1637,16 @@ impl Desktop {
             );
         };
         let rows = if queue {
-            self.player
-                .queue
-                .order
-                .iter()
-                .map(|&index| Row { index, count: 1 })
-                .collect()
+            self.queue_rows()
         } else {
             self.rows(tracks)
         };
         let count = rows.len();
         body.child(if rows.is_empty() {
-            pane.child(center(if queue {
+            pane.child(center(if queue && self.player.queue.order.is_empty() {
                 s.empty_queue
+            } else if n.page == Page::Search {
+                s.no_results
             } else if tracks.is_empty() && source != TrackSource::Library {
                 s.no_tracks
             } else if tracks.is_empty() {
@@ -1617,7 +1709,7 @@ impl Desktop {
                                         .text_center()
                                         .text_size(px(13.))
                                         .text_color(if active { t.accent } else { t.muted })
-                                        .child((i + 1).to_string()),
+                                        .child(row.count.to_string()),
                                 )
                             })
                             .when(blocked, |d| d.opacity(if t.dark { 0.52 } else { 0.56 }))
@@ -1779,6 +1871,34 @@ mod tests {
         d.toggle_queue();
         d.toggle_queue();
         assert!(d.nav.page == Page::Settings);
+    }
+
+    #[test]
+    fn queue_search_keeps_positions_and_other_pages_never_limit_playback() {
+        let tracks: Vec<Track> = serde_json::from_str(
+            r#"[{"artist":"A","title":"One"},{"artist":"B","title":"Two"},{"artist":"B","title":"Six"}]"#,
+        )
+        .unwrap();
+        let mut d = Desktop::default();
+        d.player.queue.start(
+            std::sync::Arc::new(tracks.clone()),
+            TrackSource::Library,
+            vec![2, 0, 1],
+            Some(2),
+            false,
+        );
+        d.toggle_queue();
+        d.nav.search.text = " b ".into();
+        let rows: Vec<_> = d.queue_rows().iter().map(|r| (r.index, r.count)).collect();
+        assert_eq!(rows, [(2, 1), (1, 3)]);
+        for page in [Page::Queue, Page::Settings, Page::Profile, Page::Search] {
+            d.navigate(page);
+            d.nav.search.text = "b one".into();
+            assert_eq!(d.collect_rows(&tracks, false).len(), 3);
+        }
+        d.navigate(Page::Music);
+        d.nav.search.text = "b".into();
+        assert_eq!(d.collect_rows(&tracks, false).len(), 2);
     }
 
     #[test]

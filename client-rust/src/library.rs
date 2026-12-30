@@ -15,6 +15,8 @@ use std::{
 
 pub const PAGE_SIZE: usize = 250;
 const PLAYLISTS_PER_PAGE: usize = 100;
+// Feeds load to the end on their own. A common word matches far more than anyone scrolls through.
+const SEARCH_LIMIT: usize = 1000;
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Refresh {
@@ -78,6 +80,7 @@ pub enum TrackSource {
     Library,
     Playlist(PlaylistId),
     Similar(i64, i64),
+    Search(String),
 }
 
 #[derive(Clone, PartialEq)]
@@ -316,6 +319,7 @@ enum Method<'a> {
     Playlists(u64, usize),
     Playlist(&'a PlaylistId, usize),
     Similar(i64, i64, usize),
+    Search(&'a str, usize),
     Restriction(&'a RestrictionRequest),
 }
 
@@ -529,6 +533,14 @@ fn build_request(
                 ("count", PAGE_SIZE.to_string()),
             ]);
             "https://api.vk.ru/method/audio.getRecommendations"
+        }
+        Method::Search(query, offset) => {
+            params.extend([
+                ("q", query.to_owned()),
+                ("offset", offset.to_string()),
+                ("count", PAGE_SIZE.to_string()),
+            ]);
+            "https://api.vk.ru/method/audio.search"
         }
         Method::Restriction(popup) => {
             params.push(("track_code", popup.track_code.clone()));
@@ -773,6 +785,7 @@ pub fn track_page(
         TrackSource::Library => Method::Tracks(user, offset),
         TrackSource::Playlist(key) => Method::Playlist(key, offset),
         TrackSource::Similar(owner, id) => Method::Similar(*owner, *id, offset),
+        TrackSource::Search(query) => Method::Search(query, offset),
     };
     let body = request(
         client,
@@ -781,7 +794,9 @@ pub fn track_page(
         lang,
         method,
     )?;
-    parse_page(body, offset, PAGE_SIZE, parse_track)
+    let (rows, next) = parse_page(body, offset, PAGE_SIZE, parse_track)?;
+    let next = next.filter(|n| !matches!(source, TrackSource::Search(_)) || *n < SEARCH_LIMIT);
+    Ok((rows, next))
 }
 
 pub fn playlist_page(
@@ -971,6 +986,11 @@ mod tests {
                 Method::Similar(-27, 18, 0),
                 "audio.getRecommendations",
                 "target_audio=-27_18&offset=0&count=250",
+            ),
+            (
+                Method::Search("Кино & кровь", 250),
+                "audio.search",
+                "q=%D0%9A%D0%B8%D0%BD%D0%BE+%26+%D0%BA%D1%80%D0%BE%D0%B2%D1%8C&offset=250&count=250",
             ),
         ] {
             let req = build_request(&client, token, Some("device"), "en", method).unwrap();

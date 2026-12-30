@@ -477,6 +477,10 @@ impl Login {
             self.desktop.dismiss_restriction(cx);
             return;
         }
+        if matches!(self.state, State::SignedIn(_)) {
+            self.search_vk(cx);
+            return;
+        }
         let (auth, qr, image, expires, code) = match &mut self.state {
             State::Otp {
                 auth,
@@ -727,7 +731,7 @@ impl Login {
                         window,
                         dark,
                         Some(self.desktop.title_menu(theme, cx)),
-                        self.desktop.title_search(theme, text, cx),
+                        Some(self.desktop.title_search(theme, text, cx)),
                         Some(self.desktop.title_account(library, theme, text, cx)),
                     ))
             };

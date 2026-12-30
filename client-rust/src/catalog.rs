@@ -75,6 +75,23 @@ impl Catalog {
 }
 
 impl Desktop {
+    fn open_search(&mut self) -> bool {
+        let query = self.nav.search.text.trim().to_owned();
+        if !self.nav.search.active || query.is_empty() {
+            return false;
+        }
+        let mut search = std::mem::take(&mut self.nav.search);
+        search.active = false;
+        search.selecting = false;
+        // The queue may have been opened from an older search. Do not return to it.
+        self.before_queue = None;
+        self.navigate(Page::Search);
+        self.nav.search = search;
+        self.catalog.based_on = query.clone();
+        self.catalog.source = TrackSource::Search(query);
+        true
+    }
+
     pub(super) fn remote_tracks(&self) -> bool {
         self.nav.page != Page::Queue
             && self.catalog.source != TrackSource::Library
@@ -129,6 +146,13 @@ impl Login {
             }
         }
         cx.notify();
+    }
+
+    // Typing filters the open page. Enter searches all of VK from any page.
+    pub(crate) fn search_vk(&mut self, cx: &mut Context<Self>) {
+        if self.desktop.open_search() {
+            self.fetch_selection(cx);
+        }
     }
 
     pub(super) fn fetch_playlists(&mut self, cx: &mut Context<Self>) {
@@ -275,6 +299,29 @@ mod tests {
         assert!(d.catalog.selection.items.is_empty());
         d.reset();
         assert!(d.catalog.feed_for(&source).is_none());
+    }
+
+    #[test]
+    fn enter_opens_vk_results_from_any_page_and_replaces_older_ones() {
+        let mut d = Desktop::default();
+        assert!(!d.open_search());
+        for page in [Page::Music, Page::Settings, Page::Search, Page::Queue] {
+            d.navigate(page);
+            let query = format!("query {}", page as usize);
+            d.nav.search.text = format!(" {query} ");
+            assert!(!d.open_search());
+            d.nav.search.active = true;
+            assert!(d.open_search());
+            assert!(d.nav.page == Page::Search && d.before_queue.is_none());
+            assert!(d.catalog.source == TrackSource::Search(query) && d.remote_tracks());
+            assert!(!d.nav.search.active && d.nav.search.text.starts_with(" query"));
+        }
+        let shown = d.catalog.source.clone();
+        d.toggle_queue();
+        d.toggle_queue();
+        assert!(d.nav.page == Page::Search && d.catalog.source == shown);
+        d.navigate(Page::Music);
+        assert!(d.catalog.source == TrackSource::Library && d.nav.search.text.is_empty());
     }
 
     #[test]

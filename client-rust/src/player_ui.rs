@@ -245,7 +245,7 @@ impl Login {
         };
         let n = &self.desktop.nav;
         let all = (n.group.is_none() || source != TrackSource::Library)
-            && n.search.text.trim().is_empty();
+            && self.desktop.list_filter().is_empty();
         let indices: Vec<_> = if all {
             (0..tracks.len()).collect()
         } else {
