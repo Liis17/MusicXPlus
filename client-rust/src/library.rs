@@ -122,6 +122,9 @@ pub struct Track {
     pub thumb: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub large_thumb: Option<String>,
+    // The published track behind a copy saved in someone's library.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release_key: Option<(i64, i64)>,
     pub id: Option<i64>,
     pub owner_id: Option<i64>,
     pub duration: Option<u32>,
@@ -159,6 +162,10 @@ impl Track {
         Some((self.owner_id?, self.id?))
     }
 
+    pub fn origin(&self) -> Option<(i64, i64)> {
+        self.release_key.or(self.key())
+    }
+
     pub fn artwork(&self) -> Option<&str> {
         self.album
             .as_ref()
@@ -173,6 +180,13 @@ impl Track {
             .filter(|title| !title.is_empty())
             .unwrap_or(&self.artist)
     }
+}
+
+#[derive(Debug, PartialEq, Clone, Copy)]
+pub enum Change {
+    Add((i64, i64)),
+    Restore((i64, i64)),
+    Remove((i64, i64)),
 }
 
 #[derive(Debug, PartialEq, Clone, Copy)]
@@ -192,7 +206,7 @@ impl Error {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct Profile {
     id: u64,
     first_name: String,
@@ -203,7 +217,7 @@ struct Profile {
     photo_100: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct Counters {
     audios: Option<u64>,
 }
@@ -231,6 +245,7 @@ fn parse_profile(body: serde_json::Value) -> Result<Profile, Error> {
     Ok(profile)
 }
 
+#[derive(Clone)]
 pub struct VerifiedProfile {
     client: Client,
     profile: Profile,
@@ -241,7 +256,7 @@ pub fn verify_profile(
     lang: &str,
 ) -> Result<VerifiedProfile, Error> {
     let client = Client::builder()
-        .user_agent(concat!("MusicX+/", env!("CARGO_PKG_VERSION"), " (Windows)"))
+        .user_agent(concat!("MusicX+/", env!("MUSICX_VERSION"), " (Windows)"))
         .timeout(Duration::from_secs(12))
         .no_proxy()
         .redirect(Policy::none())
@@ -321,6 +336,7 @@ enum Method<'a> {
     Similar(i64, i64, usize),
     Search(&'a str, usize),
     Restriction(&'a RestrictionRequest),
+    Change(Change),
 }
 
 fn collection(
@@ -353,6 +369,54 @@ fn next_offset(offset: usize, received: usize, total: Option<u64>) -> Option<usi
 }
 
 impl Library {
+    // Adding a track to "My music" makes a copy with the owner's ID and a new track ID.
+    pub fn saved(&self, track: &Track) -> Option<(i64, i64)> {
+        let tracks = self.tracks.as_ref().ok()?;
+        let (key, origin) = (track.key()?, track.origin()?);
+        let copy = |t: &&Track| t.key() == Some(key);
+        tracks
+            .iter()
+            .find(copy)
+            .or_else(|| tracks.iter().find(|t| t.origin() == Some(origin)))?
+            .key()
+    }
+
+    pub fn toggle(&self, track: &Track, origin: (i64, i64)) -> Change {
+        match self.saved(track) {
+            Some(copy) => Change::Remove(copy),
+            // An upload of the user has no other original to add again.
+            None if u64::try_from(origin.0) == Ok(self.user_id) => Change::Restore(origin),
+            // Another user's copy is added by its own ID, the way Music-M does it.
+            None => Change::Add(
+                track
+                    .key()
+                    .filter(|(owner, _)| u64::try_from(*owner) != Ok(self.user_id))
+                    .unwrap_or(origin),
+            ),
+        }
+    }
+
+    pub fn apply(&mut self, change: Change, id: i64, track: &Track) {
+        // A refresh started meanwhile reads the new list from VK.
+        let (None, Ok(tracks)) = (self.next, &mut self.tracks) else {
+            return;
+        };
+        let owner = self.user_id as i64;
+        let before = tracks.len();
+        if let Change::Remove(key) = change {
+            Arc::make_mut(tracks).retain(|t| t.key() != Some(key));
+        } else if tracks.iter().all(|t| t.key() != Some((owner, id))) {
+            let mut copy = track.clone();
+            copy.release_key = track.origin().filter(|key| *key != (owner, id));
+            copy.owner_id = Some(owner);
+            copy.id = Some(id);
+            Arc::make_mut(tracks).insert(0, copy);
+        }
+        self.total = self
+            .total
+            .map(|total| (total + tracks.len() as u64).saturating_sub(before as u64));
+    }
+
     fn reuse_tail(&mut self) {
         if self.next.is_none() {
             self.cached = None;
@@ -547,6 +611,18 @@ fn build_request(
             params.push(("audio_id", popup.audio_id.clone()));
             "https://api.vk.ru/method/audio.getRestrictionPopup"
         }
+        Method::Change(change) => {
+            let ((owner, id), url) = match change {
+                Change::Add(key) => (key, "https://api.vk.ru/method/audio.add"),
+                Change::Restore(key) => (key, "https://api.vk.ru/method/audio.restore"),
+                Change::Remove(key) => (key, "https://api.vk.ru/method/audio.delete"),
+            };
+            params.extend([
+                ("audio_id", id.to_string()),
+                ("owner_id", owner.to_string()),
+            ]);
+            url
+        }
     };
     crate::auth::api_headers(client.post(url))
         .form(&params)
@@ -589,7 +665,7 @@ fn request(
     serde_json::from_slice(&bytes).map_err(|_| Error::InvalidResponse)
 }
 
-fn response(mut body: serde_json::Value) -> Result<serde_json::Value, Error> {
+pub(crate) fn response(mut body: serde_json::Value) -> Result<serde_json::Value, Error> {
     if let Some(error) = body.get("error") {
         return Err(match error["error_code"].as_u64() {
             Some(5) => Error::InvalidToken,
@@ -730,6 +806,10 @@ fn parse_track(item: serde_json::Value) -> Result<Track, Error> {
             || restriction
                 .as_str()
                 .is_some_and(|s| !matches!(s.trim(), "" | "0" | "false")));
+    let release_key = item["release_audio_id"].as_str().and_then(|key| {
+        let mut parts = key.split('_').map(str::parse);
+        Some((parts.next()?.ok()?, parts.next()?.ok()?))
+    });
     let popup = if restricted {
         RestrictionRequest::from_item(&item)
     } else {
@@ -738,6 +818,7 @@ fn parse_track(item: serde_json::Value) -> Result<Track, Error> {
     let mut track: Track = serde_json::from_value(item).map_err(|_| Error::InvalidResponse)?;
     track.sources = sources;
     track.large_thumb = large_thumb;
+    track.release_key = release_key;
     track.restricted = restricted;
     track.popup = popup;
     Ok(track)
@@ -767,6 +848,50 @@ pub fn restriction_popup(
         lang,
         Method::Restriction(popup),
     )?)
+}
+
+// Returns the track ID in the library of the user, or None if VK made the change
+// but the new copy could not be found.
+pub fn change(
+    client: &Client,
+    session: &crate::auth::Session,
+    lang: &str,
+    user: u64,
+    change: Change,
+    track: &Track,
+) -> Result<Option<i64>, Error> {
+    let result = response(request(
+        client,
+        &session.access_token,
+        session.device_id.as_deref(),
+        lang,
+        Method::Change(change),
+    )?)?;
+    match change {
+        // Any answer without an error means the track is added. Failing here would
+        // invite another click, or a renewal would repeat the request, and add it twice.
+        Change::Add(key) => Ok(result.as_i64().or_else(|| {
+            let source = &TrackSource::Library;
+            let (rows, _) = track_page(client, session, lang, user, source, 0).ok()?;
+            new_copy(&rows, key, track)
+        })),
+        Change::Restore((_, id)) | Change::Remove((_, id)) => Ok(Some(id)),
+    }
+}
+
+// VK puts a new copy first, but does not always name its original.
+fn new_copy(rows: &[Track], added: (i64, i64), track: &Track) -> Option<i64> {
+    let original = |t: &&Track| {
+        t.release_key
+            .is_some_and(|key| key == added || Some(key) == track.origin())
+    };
+    rows.iter()
+        .find(original)
+        .or_else(|| {
+            rows.first()
+                .filter(|t| t.title == track.title && t.artist == track.artist)
+        })?
+        .id
 }
 
 fn parse_tracks(body: serde_json::Value) -> Result<Arc<Vec<Track>>, Error> {
@@ -953,6 +1078,90 @@ mod tests {
     }
 
     #[test]
+    fn a_saved_copy_is_recognized_by_its_original_and_can_be_added_back() {
+        let rows = parse_tracks(json!({"response":{"items":[
+            {"artist":"A","title":"Copy","owner_id":42,"id":7,"release_audio_id":"-20_5"},
+            {"artist":"A","title":"Upload","owner_id":42,"id":8}
+        ]}}));
+        let found = |owner: i64, id: i64| {
+            parse_track(json!({"artist":"A","title":"X","owner_id":owner,"id":id})).unwrap()
+        };
+        let mut lib = Library {
+            cached: None,
+            client: Client::new(),
+            user_id: 42,
+            name: String::new(),
+            avatar: None,
+            total: Some(2),
+            tracks: rows,
+            next: None,
+            page_error: None,
+        };
+        let playing = lib.tracks.as_ref().unwrap().clone();
+        // The same track from the search has the ID of the original.
+        assert_eq!(lib.saved(&found(-20, 5)), Some((42, 7)));
+        assert_eq!(lib.saved(&found(-20, 6)), None);
+
+        let toggle = |lib: &Library, t: &Track| lib.toggle(t, t.origin().unwrap());
+        for (track, back, id) in [
+            (&playing[0], Change::Add((-20, 5)), 9),
+            (&playing[1], Change::Restore((42, 8)), 8),
+        ] {
+            let remove = toggle(&lib, track);
+            assert_eq!(remove, Change::Remove(track.key().unwrap()));
+            lib.apply(remove, 0, track);
+            assert_eq!((lib.saved(track), lib.total), (None, Some(1)));
+            assert_eq!(toggle(&lib, track), back);
+            lib.apply(back, id, track);
+            assert_eq!((lib.saved(track), lib.total), (Some((42, id)), Some(2)));
+        }
+        let rows = serde_json::to_vec(lib.tracks.as_ref().unwrap().as_ref()).unwrap();
+        lib.tracks = Ok(Arc::new(serde_json::from_slice(&rows).unwrap()));
+        assert_eq!(lib.saved(&found(-20, 5)), Some((42, 9)));
+        // Pages that are still loading rely on the old offsets.
+        lib.next = Some(250);
+        lib.apply(Change::Remove((42, 9)), 9, &playing[0]);
+        assert_eq!(lib.total, Some(2));
+    }
+
+    #[test]
+    fn a_new_copy_is_found_when_vk_does_not_return_its_id() {
+        let rows = parse_tracks(json!({"response":{"items":[
+            {"artist":"A","title":"Upload","owner_id":42,"id":9},
+            {"artist":"A","title":"Release","owner_id":42,"id":8,"release_audio_id":"-20_5"},
+            {"artist":"A","title":"Old","owner_id":42,"id":7}
+        ]}}))
+        .unwrap();
+        let track = |title: &str, release: Option<&str>| {
+            parse_track(json!({
+                "artist":"A","title":title,"owner_id":77,"id":3,"release_audio_id":release
+            }))
+            .unwrap()
+        };
+        let find = |t: Track| new_copy(&rows, (77, 3), &t);
+        assert_eq!(find(track("Renamed", Some("-20_5"))), Some(8));
+        assert_eq!(find(track("Upload", None)), Some(9));
+        assert_eq!(find(track("Old", None)), None);
+
+        let lib = Library {
+            cached: None,
+            client: Client::new(),
+            user_id: 42,
+            name: String::new(),
+            avatar: None,
+            total: Some(0),
+            tracks: Ok(Arc::default()),
+            next: None,
+            page_error: None,
+        };
+        let shared = track("Release", Some("-20_5"));
+        assert_eq!(
+            lib.toggle(&shared, shared.origin().unwrap()),
+            Change::Add((77, 3))
+        );
+    }
+
+    #[test]
     fn token_is_only_in_the_form_body_for_vk_methods() {
         let client = Client::new();
         let token = "synthetic-token+value=";
@@ -991,6 +1200,21 @@ mod tests {
                 Method::Search("Кино & кровь", 250),
                 "audio.search",
                 "q=%D0%9A%D0%B8%D0%BD%D0%BE+%26+%D0%BA%D1%80%D0%BE%D0%B2%D1%8C&offset=250&count=250",
+            ),
+            (
+                Method::Change(Change::Add((-20, 5))),
+                "audio.add",
+                "audio_id=5&owner_id=-20",
+            ),
+            (
+                Method::Change(Change::Remove((42, 7))),
+                "audio.delete",
+                "audio_id=7&owner_id=42",
+            ),
+            (
+                Method::Change(Change::Restore((42, 7))),
+                "audio.restore",
+                "audio_id=7&owner_id=42",
             ),
         ] {
             let req = build_request(&client, token, Some("device"), "en", method).unwrap();

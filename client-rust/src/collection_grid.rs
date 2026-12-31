@@ -42,7 +42,7 @@ impl Desktop {
         let artist = tab == Tab::Artists;
         let gap = if t.small { 12. } else { 20. };
         let inset = if t.small { 12. } else { 32. };
-        let (columns, side) = layout(t.width - self.sidebar_width(t) - inset * 2. - 14., gap);
+        let (columns, side) = layout(t.width - inset * 2. - 14., gap);
         let tracks = lib.tracks.clone().unwrap_or_default();
         let playlists = self.catalog.playlists.items.clone();
         let weak = cx.weak_entity();
@@ -57,7 +57,7 @@ impl Desktop {
                     .map(|line| {
                         let start = line * columns;
                         let end = (start + columns).min(rows.len());
-                        scroll_row(line, &weak, smooth)
+                        scroll_row(line, &weak, smooth, page_scroll)
                             .flex()
                             .gap(px(gap))
                             .h(px(side + 74.))

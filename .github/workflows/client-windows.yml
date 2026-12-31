@@ -1,0 +1,100 @@
+name: Windows client
+
+# A tag like windows-v0.5.1 publishes version 0.5.1. Other pushes only check the build.
+on:
+  push:
+    branches: ['**']
+    tags: ['windows-v*']
+    paths: ['client-rust/**', '.github/workflows/client-windows.yml']
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  FILE: MusicXPlus-windows-x64.exe
+
+jobs:
+  build:
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: client-rust
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Read the version
+        if: github.ref_type == 'tag'
+        env:
+          TAG: ${{ github.ref_name }}
+          ID: ${{ secrets.MUSICX_QR_CLIENT_ID }}
+          SECRET: ${{ secrets.MUSICX_QR_CLIENT_SECRET }}
+        run: |
+          version=${TAG#windows-v}
+          if [[ ! $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::The tag must look like windows-v0.5.1"; exit 1
+          fi
+          if [[ -z $ID || -z $SECRET ]]; then
+            echo "::error::Add the MUSICX_QR_CLIENT_ID and MUSICX_QR_CLIENT_SECRET secrets, sign-in does not work without them"; exit 1
+          fi
+          echo "MUSICX_VERSION=$version" >> "$GITHUB_ENV"
+
+      # The app and its tests load Media Foundation, which Windows Server does not have.
+      - name: Install Media Foundation
+        shell: powershell
+        run: if (-not (Install-WindowsFeature Server-Media-Foundation).Success) { exit 1 }
+
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+
+      - name: Build
+        env:
+          MUSICX_QR_CLIENT_ID: ${{ secrets.MUSICX_QR_CLIENT_ID }}
+          MUSICX_QR_CLIENT_SECRET: ${{ secrets.MUSICX_QR_CLIENT_SECRET }}
+          # The app has to start without the Visual C++ runtime.
+          RUSTFLAGS: -C target-feature=+crt-static
+        run: |
+          cargo build --locked --release
+          cp target/release/musicxplus.exe "$FILE"
+
+      - uses: actions/upload-artifact@v7
+        if: github.ref_type == 'tag'
+        with:
+          name: app
+          path: client-rust/${{ env.FILE }}
+          if-no-files-found: error
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: app
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          {
+            echo "Скачайте \`$FILE\` и запустите. Установленное приложение обновится само через настройки."
+            echo "Файл не подписан, поэтому при первом запуске Windows может показать предупреждение: «Подробнее», затем «Выполнить в любом случае»."
+            if previous=$(git describe --tags --abbrev=0 --match 'windows-v*' "$TAG^" 2>/dev/null); then
+              echo; echo "Изменения:"
+              git log --no-merges --format='- %s' "$previous..$TAG" -- client-rust
+            fi
+          } > notes.md
+          gh release create "$TAG" "$FILE" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "MusicX+ ${TAG#windows-v} для Windows" --notes-file notes.md --latest

@@ -4,11 +4,12 @@ use super::*;
 mod full_player;
 use crate::{
     State,
+    audio_bands::BANDS,
     player::{Failure, Phase, PlayFrom},
 };
 use gpui::{
-    Bounds, HitboxBehavior, MouseButton, MouseDownEvent, ObjectFit, RenderImage, canvas, fill,
-    point, size,
+    Bounds, HitboxBehavior, MouseButton, MouseDownEvent, ObjectFit, Point, RenderImage, canvas,
+    fill, point, size,
 };
 use std::{cell::Cell, rc::Rc, sync::Arc};
 
@@ -46,15 +47,17 @@ fn playback_error(t: Theme, s: &Strings, failure: Failure) -> gpui::AnyElement {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Slider {
+pub(super) enum Slider {
     Position,
     Volume,
+    Band(usize),
 }
 
 #[derive(Default)]
 pub(super) struct Sliders {
     position: Rc<Cell<Bounds<Pixels>>>,
     volume: Rc<Cell<Bounds<Pixels>>>,
+    bands: [Rc<Cell<Bounds<Pixels>>>; BANDS],
     drag: Option<(Slider, f64)>,
 }
 
@@ -111,10 +114,15 @@ impl Sliders {
         self.drag.is_some()
     }
 
-    fn rect(&self, kind: Slider) -> &Rc<Cell<Bounds<Pixels>>> {
+    pub(super) fn dragged(&self, kind: Slider) -> bool {
+        matches!(self.drag, Some((active, _)) if active == kind)
+    }
+
+    pub(super) fn rect(&self, kind: Slider) -> &Rc<Cell<Bounds<Pixels>>> {
         match kind {
             Slider::Position => &self.position,
             Slider::Volume => &self.volume,
+            Slider::Band(band) => &self.bands[band],
         }
     }
 
@@ -122,12 +130,13 @@ impl Sliders {
         &self,
         kind: Slider,
         value: f64,
+        loaded: f64,
         enabled: bool,
         t: Theme,
         cx: &Context<Login>,
     ) -> Div {
         let area = self.rect(kind).clone();
-        let dragged = matches!(self.drag, Some((active, _)) if active == kind);
+        let dragged = self.dragged(kind);
         let value = value.clamp(0., 1.) as f32;
         div()
             .flex_1()
@@ -138,8 +147,7 @@ impl Sliders {
                 d.cursor_pointer().hover(|d| d).on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |app, e: &MouseDownEvent, _, cx| {
-                        app.desktop.sliders.drag = Some((kind, value as f64));
-                        app.drag_slider(e.position.x, false, cx);
+                        app.start_slider(kind, e.position, cx);
                     }),
                 )
             })
@@ -157,6 +165,11 @@ impl Sliders {
                             fill(track, t.muted.opacity(if t.stage { 0.45 } else { 0.3 }))
                                 .corner_radii(px(2.)),
                         );
+                        if loaded > 0. {
+                            let part = Bounds::new(origin, size(width * loaded as f32, px(4.)));
+                            window
+                                .paint_quad(fill(part, t.muted.opacity(0.35)).corner_radii(px(2.)));
+                        }
                         if enabled {
                             let amount = width * value;
                             let played = Bounds::new(origin, size(amount, px(4.)));
@@ -165,18 +178,7 @@ impl Sliders {
                             if !active {
                                 return;
                             }
-                            let center = origin + point(amount, px(2.));
-                            for (r, color) in [
-                                (7., t.edge),
-                                (6., rgb(if t.dark { 0x454545 } else { 0xffffff })),
-                                (4.5, t.accent),
-                            ] {
-                                let knob = Bounds::new(
-                                    center - point(px(r), px(r)),
-                                    size(px(r * 2.), px(r * 2.)),
-                                );
-                                window.paint_quad(fill(knob, color).corner_radii(px(r)));
-                            }
+                            knob(origin + point(amount, px(2.)), t, window);
                         }
                     },
                 )
@@ -185,17 +187,38 @@ impl Sliders {
     }
 }
 
+pub(super) fn knob(center: Point<Pixels>, t: Theme, window: &mut gpui::Window) {
+    for (r, color) in [
+        (7., t.edge),
+        (6., rgb(if t.dark { 0x454545 } else { 0xffffff })),
+        (4.5, t.accent),
+    ] {
+        let circle = Bounds::new(center - point(px(r), px(r)), size(px(r * 2.), px(r * 2.)));
+        window.paint_quad(fill(circle, color).corner_radii(px(r)));
+    }
+}
+
 impl Login {
-    pub(super) fn drag_slider(&mut self, x: Pixels, finish: bool, cx: &mut Context<Self>) {
+    pub(super) fn start_slider(&mut self, kind: Slider, at: Point<Pixels>, cx: &mut Context<Self>) {
+        self.desktop.sliders.drag = Some((kind, 0.));
+        self.drag_slider(at, false, cx);
+    }
+
+    pub(super) fn drag_slider(&mut self, at: Point<Pixels>, finish: bool, cx: &mut Context<Self>) {
         let sliders = &mut self.desktop.sliders;
         let Some((kind, _)) = sliders.drag else {
             return;
         };
         let area = sliders.rect(kind).get();
-        let value = ((x - area.origin.x) / area.size.width.max(px(1.))).clamp(0., 1.) as f64;
+        let value = match kind {
+            Slider::Band(_) => 1. - (at.y - area.origin.y) / area.size.height.max(px(1.)),
+            _ => (at.x - area.origin.x) / area.size.width.max(px(1.)),
+        }
+        .clamp(0., 1.) as f64;
         sliders.drag = (!finish).then_some((kind, value));
         match kind {
             Slider::Volume => self.control(Action::Volume(value), cx),
+            Slider::Band(band) => self.set_band(band, value, cx),
             Slider::Position if finish => {
                 self.control(Action::Seek(value * self.desktop.player.duration), cx)
             }
@@ -222,20 +245,15 @@ impl Login {
             self.show_restriction(track.clone(), source, index, cx);
             return;
         }
-        let queue_page = self.desktop.nav.page == Page::Queue;
         let q = &self.desktop.player.queue;
-        let selected = q.order.get(q.cursor) == Some(&index)
-            && (queue_page
-                || (q.source == source && track.key() == q.current().and_then(Track::key)));
+        let key = track.origin();
+        // Likes insert and remove library rows, so their positions and IDs can differ from the queue.
+        let by_key = source == TrackSource::Library && key.is_some();
+        let selected = q.source == source
+            && (by_key || q.order.get(q.cursor) == Some(&index))
+            && key == q.current().and_then(Track::origin);
         if selected {
             self.control(Action::Toggle, cx);
-        } else if queue_page {
-            let q = &mut self.desktop.player.queue;
-            if let Some(pos) = q.order.iter().position(|&item| item == index)
-                && q.select(pos)
-            {
-                self.play_current(PlayFrom::Click, cx);
-            }
         } else {
             self.start_list(Some(index), cx);
         }
@@ -285,7 +303,7 @@ fn timestamp(seconds: f64) -> String {
     format!("{}:{:02}", seconds / 60, seconds % 60)
 }
 
-fn button(
+pub(super) fn button(
     id: &'static str,
     glyph: &'static str,
     t: Theme,
@@ -354,10 +372,14 @@ impl Desktop {
             .flex_1()
             .min_w_0()
             .child(time(progress * p.duration))
-            .child(
-                self.sliders
-                    .render(Slider::Position, progress, can_seek, t, cx),
-            )
+            .child(self.sliders.render(
+                Slider::Position,
+                progress,
+                self.player.loaded,
+                can_seek,
+                t,
+                cx,
+            ))
             .child(time(p.duration))
     }
 
@@ -367,7 +389,8 @@ impl Desktop {
         div()
             .flex()
             .items_center()
-            .flex_shrink_0()
+            // The buttons next to it keep their size in a narrow window.
+            .min_w(px(90.))
             .w(px(if t.stage {
                 186.
             } else if t.small {
@@ -394,12 +417,19 @@ impl Desktop {
                     app.control(Action::Volume(v), cx);
                 })),
             )
-            .child(self.sliders.render(Slider::Volume, p.volume, true, t, cx))
+            .child(
+                self.sliders
+                    .render(Slider::Volume, p.volume, 0., true, t, cx),
+            )
     }
 
     fn track_detail(&self, track: &Track, t: Theme, s: &Strings) -> gpui::AnyElement {
+        if let Some(error) = self.like_error(track, s) {
+            return div().truncate().child(error).into_any_element();
+        }
         match self.player.phase {
             Phase::Loading => t.label(s.loading_track),
+            Phase::Playing if self.player.buffering => t.label(s.loading_track),
             Phase::Unavailable(failure) => playback_error(t, s, failure),
             Phase::DeviceError => t.label(s.device_error),
             _ => div()
@@ -485,13 +515,13 @@ impl Desktop {
     }
 
     fn queue_button(&self, t: Theme, cx: &Context<Login>) -> gpui::Stateful<Div> {
-        let open = self.nav.page == Page::Queue && !t.stage;
+        let open = self.queue_open() && !t.stage;
         button("queue", "\u{e8fd}", t, true, open).on_click(cx.listener(|a, _, window, cx| {
             if window.is_fullscreen() {
                 a.desktop.toggle_fullscreen(window, cx);
-                a.desktop.navigate(Page::Queue);
+                a.desktop.show_queue(true);
             } else {
-                a.desktop.toggle_queue();
+                a.desktop.show_queue(!a.desktop.queue_open());
             }
             cx.notify();
         }))
@@ -616,12 +646,14 @@ impl Desktop {
         let mut lines = div()
             .relative()
             .h(px(side))
-            .flex_1()
             .min_w_0()
-            .overflow_hidden();
+            .overflow_hidden()
+            // The lines are placed over an invisible copy, so the slot is as wide as the text.
+            .child(text(q.current(), false).invisible());
         if let Some((track, offset)) = slide.leaving() {
             let track = track.as_ref();
             art = art.child(self.mini_artwork(track, offset, side, lib, t, cx));
+            lines = lines.child(text(track, true).invisible());
             lines = lines.child(line(offset).child(text(track, true).flex_1().min_w_0()));
         }
         let current = q.current();
@@ -633,6 +665,7 @@ impl Desktop {
             .gap(px(if t.small { 10. } else { 14. }))
             .child(art.child(self.mini_artwork(current, offset, side, lib, t, cx)))
             .child(lines.child(line(offset).child(text(current, false).flex_1().min_w_0())))
+            .children(self.like_button(lib, t, cx))
     }
 
     pub(super) fn mini_player(
@@ -644,6 +677,7 @@ impl Desktop {
     ) -> Div {
         let timeline = self.timeline(t, cx);
         let transport = self.transport(t, lib, cx);
+        let equalizer = self.equalizer_button(t, cx);
         let volume = self.volume(t, cx);
         let expand = button("enter-fullscreen", "\u{e740}", t, true, false)
             .on_click(cx.listener(|a, _, w, cx| a.desktop.toggle_fullscreen(w, cx)));
@@ -680,6 +714,7 @@ impl Desktop {
                         .items_center()
                         .gap(px(8.))
                         .child(timeline)
+                        .children(equalizer)
                         .child(volume)
                         .child(expand),
                 )
@@ -704,6 +739,7 @@ impl Desktop {
                         .flex()
                         .items_center()
                         .justify_end()
+                        .children(equalizer)
                         .when(!t.narrow, |d| d.child(self.queue_button(t, cx)))
                         .child(volume)
                         .child(expand),

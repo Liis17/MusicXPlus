@@ -45,6 +45,13 @@ pub fn save(session: &Session) -> Result<(), Error> {
     let name = target();
     let mut blob = serde_json::to_vec(session).map_err(|_| Error::Invalid)?;
     if blob.len() > CRED_MAX_CREDENTIAL_BLOB_SIZE as usize {
+        // The sign-in itself matters more than the means to renew it.
+        if session.exchange_token.is_some() {
+            return save(&Session {
+                exchange_token: None,
+                ..session.clone()
+            });
+        }
         return Err(Error::Invalid);
     }
     let cred = CREDENTIALW {

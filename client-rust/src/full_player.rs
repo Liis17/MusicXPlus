@@ -267,6 +267,7 @@ impl Desktop {
                     q.order.len()
                 )))
             })
+            .children(self.like_button(lib, t, cx))
             .child(self.volume(t, cx));
         self.surface(t, cx)
             .bg(linear_gradient(

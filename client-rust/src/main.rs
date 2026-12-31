@@ -2,15 +2,26 @@
 
 #[cfg(windows)]
 mod audio;
+mod audio_bands;
 mod auth;
+#[cfg(windows)]
+mod autostart;
 mod cache;
 mod covers;
 mod credentials;
 mod desktop;
+#[cfg(any(windows, test))]
+mod download;
+#[cfg(windows)]
+mod growing;
 mod i18n;
 #[cfg(windows)]
 mod identity;
+#[cfg(windows)]
+mod instance;
 mod library;
+#[cfg(windows)]
+mod loudness;
 #[cfg(target_os = "macos")]
 mod macos;
 mod media_cache;
@@ -24,7 +35,10 @@ mod scramble;
 mod scroll;
 mod search;
 #[cfg(windows)]
+mod thumbbar;
+#[cfg(windows)]
 mod tray;
+mod update;
 #[cfg(target_os = "macos")]
 use macos::titlebar;
 
@@ -190,12 +204,8 @@ fn titlebar(
                 .items_center()
                 .justify_end()
                 .when(version, |d| {
-                    d.pr(px(8.)).child(
-                        div()
-                            .text_size(px(12.))
-                            .opacity(0.3)
-                            .child(env!("CARGO_PKG_VERSION")),
-                    )
+                    d.pr(px(8.))
+                        .child(div().text_size(px(12.)).opacity(0.3).child(update::VERSION))
                 }),
         )
         .children(account)
@@ -205,19 +215,78 @@ fn titlebar(
 }
 
 impl Login {
+    #[cfg(windows)]
+    fn thumbbar(&self) -> thumbbar::State {
+        let player = &self.desktop.player;
+        let current = player.queue.current().is_some();
+        thumbbar::State {
+            playing: player.playing(),
+            previous: current,
+            toggle: current,
+            next: player.queue.has_next(),
+            language: self.language,
+        }
+    }
+
     fn save_session(&mut self) {
         if let LoginSession::Active(session) = &self.session {
             self.desktop.session_save_error = credentials::save(session).is_err();
         }
     }
 
-    fn remember(&mut self, session: &auth::Session) {
-        if matches!(self.session, LoginSession::Pending(_)) {
-            self.session = LoginSession::Pending(session.clone());
-            return;
+    fn remember(&mut self, session: &auth::Session, cx: &mut Context<Self>) {
+        if self.session.renew(session) {
+            self.save_session();
+            self.request_exchange_token(cx);
         }
-        self.session = LoginSession::Active(session.clone());
-        self.save_session();
+    }
+
+    // Sign-in works without it, but the session then ends with its access token.
+    fn request_exchange_token(&mut self, cx: &mut Context<Self>) {
+        let LoginSession::Active(session) = &self.session else {
+            return;
+        };
+        let session = session.clone();
+        self.desktop.renewal = None;
+        cx.spawn(async move |view, cx| {
+            let token = session.access_token.clone();
+            let mut attempts = 1;
+            let result = loop {
+                let session = session.clone();
+                let result = smol::unblock(move || renewal::exchange_token(&session)).await;
+                match result {
+                    Err(
+                        library::Error::Timeout
+                        | library::Error::Unavailable
+                        | library::Error::Http(_),
+                    ) if attempts < 5 => {
+                        attempts += 1;
+                        smol::Timer::after(Duration::from_secs(30)).await;
+                    }
+                    result => break result,
+                }
+            };
+            let _ = view.update(cx, |this, cx| {
+                let current = this.session.current();
+                if current.is_none_or(|s| s.access_token != token) {
+                    return;
+                }
+                // The previous exchange token stays in use if VK did not issue a new one.
+                let kept = current.is_some_and(|s| s.exchange_token.is_some());
+                this.desktop.renewal = Some(match result {
+                    Ok(exchange) => {
+                        if this.session.attach(&token, exchange) {
+                            this.save_session();
+                        }
+                        Ok(())
+                    }
+                    Err(_) if kept => Ok(()),
+                    Err(error) => Err(error),
+                });
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn restore(&mut self, cx: &mut Context<Self>) {
@@ -250,10 +319,21 @@ impl Login {
         .detach();
     }
 
-    fn signed_in(&mut self, library: library::Library, cx: &mut Context<Self>) {
+    fn signed_in(
+        &mut self,
+        library: library::Library,
+        last: Option<library::Track>,
+        cx: &mut Context<Self>,
+    ) {
         Self::save_library(&library, cx);
         self.desktop.covers.clear(cx);
         self.desktop.open(library.user_id);
+        let player = &mut self.desktop.player;
+        if let Some(track) = last
+            && player.queue.current().is_none()
+        {
+            player.restore(track, library.tracks.as_ref().ok());
+        }
         self.state = State::SignedIn(library);
         self.load_pages(cx);
     }
@@ -281,7 +361,7 @@ impl Login {
                     break;
                 };
                 let result = renewal::execute(session, fetch, |updated| {
-                    view.update(cx, |this, _| this.remember(updated))
+                    view.update(cx, |this, cx| this.remember(updated, cx))
                         .map_err(|_| library::Error::Unavailable)
                 })
                 .await;
@@ -325,7 +405,7 @@ impl Login {
                 session,
                 move |current| library::verify_profile(current, lang),
                 |updated| {
-                    view.update(cx, |this, _| this.remember(updated))
+                    view.update(cx, |this, cx| this.remember(updated, cx))
                         .map_err(|_| library::Error::Unavailable)
                 },
             )
@@ -355,17 +435,38 @@ impl Login {
             };
             // Persist immediately after verifying the account. A slow or
             // rejected music request must not delay or undo the login.
-            let Ok(Some(current)) = view.update(cx, |this, _| {
+            let Ok(Some(current)) = view.update(cx, |this, cx| {
                 if this.session.confirm(profile.user_id()) || this.desktop.session_save_error {
                     this.save_session();
                 }
-                this.session.current().cloned()
+                let current = this.session.current().cloned()?;
+                if current.exchange_token.is_none() {
+                    this.request_exchange_token(cx);
+                } else {
+                    this.desktop.renewal = Some(Ok(()));
+                }
+                Some(current)
             }) else {
                 return;
             };
-            let library = smol::unblock(move || profile.load(&current, lang, refresh)).await;
+            let load = {
+                let current = current.clone();
+                let profile = profile.clone();
+                move || {
+                    let last = cache::last_track(profile.user_id());
+                    (profile.load(&current, lang, refresh), last)
+                }
+            };
+            let (mut library, last) = smol::unblock(load).await;
+            // VK can accept the profile request and still reject the music one.
+            if let Some(reason) = library.tracks.as_ref().err().copied()
+                && let Ok(updated) = renewal::renew(current, reason).await
+            {
+                let _ = view.update(cx, |this, cx| this.remember(&updated, cx));
+                library = smol::unblock(move || profile.load(&updated, lang, refresh)).await;
+            }
             let _ = view.update(cx, |this, cx| {
-                this.signed_in(library, cx);
+                this.signed_in(library, last, cx);
                 cx.notify();
             });
         }));
@@ -491,6 +592,10 @@ impl Login {
     }
 
     fn submit_code(&mut self, cx: &mut Context<Self>) {
+        if self.desktop.confirming() {
+            self.accept(cx);
+            return;
+        }
         if self.desktop.restriction_open() {
             self.desktop.dismiss_restriction(cx);
             return;
@@ -573,6 +678,12 @@ impl Login {
     fn key(&mut self, event: &gpui::KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if matches!(self.state, State::SignedIn(_)) {
             let key = event.keystroke.key.as_str();
+            if self.desktop.confirming() {
+                if key == "escape" && !event.is_held {
+                    self.desktop.dismiss_confirm(cx);
+                }
+                return;
+            }
             if self.desktop.restriction_open() {
                 if key == "escape" && !event.is_held {
                     self.desktop.dismiss_restriction(cx);
@@ -764,7 +875,9 @@ impl Login {
                         Some(self.desktop.title_account(library, theme, text, cx)),
                     ))
             };
-            return desktop.children(self.desktop.restriction_dialog(theme, text, cx));
+            return desktop
+                .children(self.desktop.restriction_dialog(theme, text, cx))
+                .children(self.desktop.confirm_dialog(theme, text, cx));
         }
         let progress = |started: Instant| {
             let phase = (started.elapsed().as_secs_f32() / 1.4).fract();
@@ -1070,7 +1183,16 @@ impl Render for Login {
 }
 
 fn main() {
+    #[cfg(windows)]
+    if !instance::claim(update::just_updated()) {
+        // Autostart does not open a window that is already in the tray.
+        if !autostart::starts_in_tray() {
+            instance::show_running();
+        }
+        return;
+    }
     media_cache::init();
+    update::clean();
     let app = gpui_platform::application();
     #[cfg(target_os = "macos")]
     app.on_reopen(macos::show);
@@ -1086,6 +1208,8 @@ fn main() {
             gpui::KeyBinding::new("enter", Submit, Some("Login")),
         ]);
         let desktop = desktop::Desktop::load();
+        #[cfg(windows)]
+        let in_tray = autostart::starts_in_tray();
         cx.open_window(
             WindowOptions {
                 titlebar: Some(TitlebarOptions {
@@ -1102,12 +1226,37 @@ fn main() {
                 window_min_size: Some(size(px(420.), px(630.))),
                 #[cfg(windows)]
                 window_background: WindowBackgroundAppearance::MicaBackdrop,
+                #[cfg(windows)]
+                show: !in_tray,
+                #[cfg(windows)]
+                focus: !in_tray,
                 ..Default::default()
             },
-            |window, cx| {
+            move |window, cx| {
                 let language = Language::load();
                 #[cfg(windows)]
-                tray::install(window, language);
+                {
+                    tray::install(window, language);
+                    cx.on_app_quit(|_| {
+                        tray::remove();
+                        async {}
+                    })
+                    .detach();
+                }
+                #[cfg(windows)]
+                if in_tray {
+                    let (show, shown) = async_channel::bounded(1);
+                    if !tray::start_hidden(window, show.clone()) {
+                        let _ = show.try_send(());
+                    }
+                    window
+                        .spawn(cx, async move |cx| {
+                            if shown.recv().await.is_ok() {
+                                let _ = cx.update(|window, _| window.activate_window());
+                            }
+                        })
+                        .detach();
+                }
                 #[cfg(target_os = "macos")]
                 macos::install(window, language, cx);
                 let view = cx.new(|cx| {
@@ -1117,9 +1266,9 @@ fn main() {
                     })
                     .detach();
                     cx.observe_window_bounds(window, |view, window, cx| {
-                        // A minimized window does not report whether it was maximized.
+                        // A hidden window does not report its real size and state.
                         #[cfg(windows)]
-                        if tray::minimized(window) {
+                        if tray::hidden(window) {
                             return;
                         }
                         view.remember_window(window.window_bounds(), cx);
@@ -1153,7 +1302,25 @@ fn main() {
                         }
                     })
                     .detach();
-                view.update(cx, |this, cx| this.restore(cx));
+                #[cfg(windows)]
+                {
+                    let (clicks, actions) = async_channel::unbounded();
+                    thumbbar::install(window, clicks);
+                    cx.observe(&view, |view, cx| thumbbar::update(view.read(cx).thumbbar()))
+                        .detach();
+                    view.update(cx, |_, cx| {
+                        cx.spawn(async move |view, cx| {
+                            while let Ok(action) = actions.recv().await {
+                                let _ = view.update(cx, |this, cx| this.control(action, cx));
+                            }
+                        })
+                        .detach();
+                    });
+                }
+                view.update(cx, |this, cx| {
+                    this.restore(cx);
+                    this.check_updates_at_start(cx);
+                });
                 view
             },
         )

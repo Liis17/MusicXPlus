@@ -1,4 +1,7 @@
-use super::*;
+use super::{
+    dialog::{accent_button, modal},
+    *,
+};
 use crate::{State, library::RestrictionMessage};
 
 pub(super) struct Dialog {
@@ -109,108 +112,64 @@ impl Desktop {
             None if dialog.loading.is_some() => (s.track_unavailable, s.loading_list),
             None => (s.track_unavailable, s.track_restricted),
         };
-        let button = div()
-            .id("dismiss-restriction")
-            .w_full()
-            .h(px(32.))
-            .rounded(px(4.))
+        let content = div()
             .flex()
-            .items_center()
-            .justify_center()
-            .cursor_pointer()
-            .bg(t.accent)
-            .text_color(rgb(if t.dark { 0x101010 } else { 0xffffff }))
-            .hover(move |d| d.bg(t.accent.opacity(0.88)))
-            .child(t.label(s.dismiss))
-            .on_click(cx.listener(|a, _, _, cx| a.desktop.dismiss_restriction(cx)));
-        let card = div()
-            .id("restriction-card")
-            .w(px(424_f32.min(t.width - 32.)))
-            .rounded(px(8.))
-            .shadow_xl()
-            .overflow_hidden()
-            .border_1()
-            .border_color(t.edge)
-            .bg(rgb(if t.dark { 0x2b2b2b } else { 0xffffff }))
-            .text_color(t.ink)
-            .on_click(|_, _, cx| cx.stop_propagation())
+            .flex_col()
+            .gap(px(16.))
             .child(
                 div()
-                    .p(px(24.))
                     .flex()
-                    .flex_col()
-                    .gap(px(16.))
-                    .child(
-                        div()
-                            .text_size(px(20.))
-                            .line_height(px(26.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(heading.to_owned()),
-                    )
+                    .items_center()
+                    .gap(px(12.))
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(12.))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .flex_shrink_0()
-                                    .size(px(42.))
-                                    .rounded(px(6.))
-                                    .bg(t.accent.opacity(0.10))
-                                    .text_color(t.accent)
-                                    .child(icon("\u{e72e}", 20.)),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(
-                                        div()
-                                            .truncate()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .child(dialog.title.clone()),
-                                    )
-                                    .child(
-                                        div()
-                                            .truncate()
-                                            .text_color(t.muted)
-                                            .child(dialog.artist.clone()),
-                                    ),
-                            ),
+                            .justify_center()
+                            .flex_shrink_0()
+                            .size(px(42.))
+                            .rounded(px(6.))
+                            .bg(t.accent.opacity(0.10))
+                            .text_color(t.accent)
+                            .child(icon("\u{e72e}", 20.)),
                     )
                     .child(
                         div()
-                            .id("restriction-message")
-                            .min_h(px(40.))
-                            .max_h(px(190.))
-                            .overflow_y_scroll()
-                            .child(body.to_owned()),
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .truncate()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(dialog.title.clone()),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_color(t.muted)
+                                    .child(dialog.artist.clone()),
+                            ),
                     ),
             )
             .child(
                 div()
-                    .p(px(24.))
-                    .border_t_1()
-                    .border_color(t.edge)
-                    .bg(rgb(if t.dark { 0x202020 } else { 0xf3f3f3 }))
-                    .child(button),
+                    .id("restriction-message")
+                    .min_h(px(40.))
+                    .max_h(px(190.))
+                    .overflow_y_scroll()
+                    .child(body.to_owned()),
             );
-        Some(
-            div()
-                .id("restriction-modal")
-                .absolute()
-                .inset_0()
-                .occlude()
-                .flex()
-                .items_center()
-                .justify_center()
-                .bg(rgba(0x00000060))
-                .on_click(cx.listener(|a, _, _, cx| a.desktop.dismiss_restriction(cx)))
-                .child(card),
-        )
+        Some(modal(
+            "restriction-modal",
+            t,
+            heading,
+            content,
+            accent_button(t, s.dismiss)
+                .id("dismiss-restriction")
+                .w_full()
+                .on_click(cx.listener(|a, _, _, cx| a.desktop.dismiss_restriction(cx))),
+            Desktop::dismiss_restriction,
+            cx,
+        ))
     }
 }

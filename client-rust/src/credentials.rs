@@ -51,6 +51,33 @@ impl LoginSession {
         needs_save
     }
 
+    // A request that outlived a sign-out must not bring the session back.
+    // Return true only if the session changed.
+    pub fn renew(&mut self, updated: &Session) -> bool {
+        let Some(current) = self.current() else {
+            return false;
+        };
+        if current.user_id != updated.user_id || current.access_token == updated.access_token {
+            return false;
+        }
+        *self = match self {
+            Self::Pending(_) => Self::Pending(updated.clone()),
+            _ => Self::Active(updated.clone()),
+        };
+        true
+    }
+
+    // The token belongs to the session it was requested for.
+    pub fn attach(&mut self, access_token: &str, exchange_token: String) -> bool {
+        match self {
+            Self::Active(session) if session.access_token == access_token => {
+                session.exchange_token = Some(exchange_token);
+                true
+            }
+            _ => false,
+        }
+    }
+
     pub fn recover(&mut self, error: crate::library::Error, saved: Option<Session>) -> Recovery {
         if !error.rejects_session() {
             return Recovery::ShowError;
@@ -85,7 +112,7 @@ mod tests {
             access_token: token.into(),
             user_id: Some(id),
             device_id: Some("test-device".into()),
-            renewal: None,
+            exchange_token: None,
         }
     }
 
@@ -102,6 +129,26 @@ mod tests {
             assert!(state.current().is_some());
         }
         assert!(!state.confirm(42));
+    }
+
+    #[test]
+    fn late_renewals_do_not_undo_a_sign_out_or_replace_a_newer_session() {
+        let mut empty = LoginSession::Empty;
+        assert!(!empty.renew(&sample(42, "new")));
+        assert!(empty.current().is_none());
+        assert!(!empty.attach("new", "spare".into()));
+
+        let mut state = LoginSession::Active(sample(42, "old"));
+        assert!(!state.renew(&sample(43, "foreign")));
+        assert!(state.renew(&sample(42, "new")));
+        assert!(!state.attach("old", "stale".into()));
+        assert!(state.attach("new", "spare".into()));
+        // A second request that met the same expiry reports the same token.
+        assert!(!state.renew(&sample(42, "new")));
+        assert_eq!(
+            state.current().unwrap().exchange_token.as_deref(),
+            Some("spare")
+        );
     }
 
     #[test]
