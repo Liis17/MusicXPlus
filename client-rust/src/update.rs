@@ -59,6 +59,8 @@ pub enum Failure {
     // The app cannot change files in its own folder.
     Folder,
     Damaged,
+    // The new version is in place, but did not start.
+    Restart,
 }
 
 // The timeout covers each read, not the whole download.

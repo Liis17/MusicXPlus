@@ -160,6 +160,7 @@ pub struct Strings {
     pub update_network: &'static str,
     pub update_folder: &'static str,
     pub update_damaged: &'static str,
+    pub update_restart: &'static str,
     pub update_install: &'static str,
     pub update_check: &'static str,
     pub update_page: &'static str,
@@ -337,8 +338,13 @@ const RU: Strings = Strings {
     update_ready: "Приложение скачает новую версию и перезапустится",
     update_loading: "Скачиваем. После загрузки приложение перезапустится",
     update_network: "Не удалось связаться с GitHub. Проверьте подключение к сети",
-    update_folder: "Приложение не может заменить свой файл. Скачайте новую версию вручную",
+    update_folder: if cfg!(target_os = "macos") {
+        "Перенесите MusicX+ в папку «Программы», откройте и попробуйте ещё раз"
+    } else {
+        "Приложение не может заменить свой файл. Скачайте новую версию вручную"
+    },
     update_damaged: "Файл скачался с ошибкой. Попробуйте ещё раз",
+    update_restart: "Новая версия установлена. Закройте приложение и откройте снова",
     update_install: "Обновить",
     update_check: "Проверить",
     update_page: "Открыть страницу",
@@ -508,8 +514,13 @@ const EN: Strings = Strings {
     update_ready: "The app will download the new version and restart",
     update_loading: "Downloading. The app will restart afterwards",
     update_network: "Could not reach GitHub. Check your network connection",
-    update_folder: "The app cannot replace its own file. Download the new version manually",
+    update_folder: if cfg!(target_os = "macos") {
+        "Move MusicX+ to the Applications folder, open it and try again"
+    } else {
+        "The app cannot replace its own file. Download the new version manually"
+    },
     update_damaged: "The file was damaged while downloading. Try again",
+    update_restart: "The new version is installed. Quit the app and open it again",
     update_install: "Update",
     update_check: "Check",
     update_page: "Open the page",

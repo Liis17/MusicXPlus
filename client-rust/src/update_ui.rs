@@ -57,16 +57,32 @@ impl Login {
 
     fn install_update(&mut self, cx: &mut Context<Self>) {
         let updates = &mut self.desktop.updates;
-        let Some(release) = updates.release.clone() else {
-            return;
-        };
         let received = Arc::<AtomicU64>::default();
         updates.status = Status::Loading(received.clone());
         cx.notify();
         cx.spawn(async move |view, cx| {
+            // The found release may have been replaced since the app started.
+            let found = smol::unblock(update::find).await;
+            let fresh = view.update(cx, |this, cx| {
+                let updates = &mut this.desktop.updates;
+                match found {
+                    Ok(release) => updates.release = release,
+                    Err(failure) => {
+                        updates.status = Status::Failed(failure);
+                        cx.notify();
+                        return None;
+                    }
+                }
+                if updates.release.is_none() {
+                    updates.status = Status::Idle;
+                    cx.notify();
+                }
+                updates.release.clone()
+            });
+            let Ok(Some(release)) = fresh else { return };
             let install = smol::unblock(move || {
                 let app = update::install(&release, &received)?;
-                update::start(&app).map_err(|_| Failure::Folder)
+                update::start(&app).map_err(|_| Failure::Restart)
             });
             let progress = async {
                 loop {
@@ -135,6 +151,7 @@ impl Desktop {
             (Status::Failed(Failure::Network), _) => s.update_network,
             (Status::Failed(Failure::Folder), _) => s.update_folder,
             (Status::Failed(Failure::Damaged), _) => s.update_damaged,
+            (Status::Failed(Failure::Restart), _) => s.update_restart,
             (Status::Idle, Some(_)) => s.update_ready,
             (Status::Idle, None) => s.update_latest,
         }
@@ -148,7 +165,7 @@ impl Desktop {
         };
         let controls = div().flex().items_center().gap(px(16.));
         match (&self.updates.status, &self.updates.release) {
-            (Status::Checking, _) => controls.child(versions),
+            (Status::Checking | Status::Failed(Failure::Restart), _) => controls.child(versions),
             (Status::Loading(received), Some(release)) => {
                 let received = received.load(Ordering::Relaxed);
                 controls.child(format!("{}%", received * 100 / release.size.max(1)))
