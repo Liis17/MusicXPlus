@@ -1,15 +1,26 @@
 #!/bin/sh
-# Build a local app bundle so Finder and the Dock use the MusicX+ name and icon.
+# Build an app bundle so Finder and the Dock use the MusicX+ name and icon.
+# "./build-macos.sh release" makes the universal bundle that gets published.
 set -eu
 cd "$(dirname "$0")"
-cargo build --locked --target-dir target
-app="target/debug/MusicX+.app"
+if [ "${1:-}" = release ]; then
+    out=target/release
+    for arch in aarch64 x86_64; do
+        cargo build --locked --release --target "$arch-apple-darwin" --target-dir target
+    done
+    mkdir -p "$out"
+    lipo -create target/*-apple-darwin/release/musicxplus -output "$out/musicxplus"
+else
+    out=target/debug
+    cargo build --locked --target-dir target
+fi
+app="$out/MusicX+.app"
 contents="$app/Contents"
-version=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml)
+version=${MUSICX_VERSION:-$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml)}
 mkdir -p "$contents/MacOS" "$contents/Resources"
-cp target/debug/musicxplus "$contents/MacOS/MusicX+"
-sips -s format png -z 256 256 musicx.ico --out target/debug/musicx.png >/dev/null
-sips -s format icns target/debug/musicx.png --out "$contents/Resources/musicx.icns" >/dev/null
+cp "$out/musicxplus" "$contents/MacOS/MusicX+"
+sips -s format png -z 256 256 musicx.ico --out "$out/musicx.png" >/dev/null
+sips -s format icns "$out/musicx.png" --out "$contents/Resources/musicx.icns" >/dev/null
 cat > "$contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0">

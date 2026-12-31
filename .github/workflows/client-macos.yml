@@ -1,0 +1,96 @@
+name: macOS client
+
+# A tag like macos-v0.5.1 publishes version 0.5.1. Other pushes only check the build.
+on:
+  push:
+    branches: ['**']
+    tags: ['macos-v*']
+    paths: ['client-rust/**', '.github/workflows/client-macos.yml']
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  FILE: MusicXPlus-macos-universal.zip
+
+jobs:
+  build:
+    runs-on: macos-latest
+    defaults:
+      run:
+        working-directory: client-rust
+    env:
+      MACOSX_DEPLOYMENT_TARGET: '11.0'
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Read the version
+        if: github.ref_type == 'tag'
+        env:
+          TAG: ${{ github.ref_name }}
+          ID: ${{ secrets.MUSICX_QR_CLIENT_ID }}
+          SECRET: ${{ secrets.MUSICX_QR_CLIENT_SECRET }}
+        run: |
+          version=${TAG#macos-v}
+          if [[ ! $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::The tag must look like macos-v0.5.1"; exit 1
+          fi
+          if [[ -z $ID || -z $SECRET ]]; then
+            echo "::error::Add the MUSICX_QR_CLIENT_ID and MUSICX_QR_CLIENT_SECRET secrets, sign-in does not work without them"; exit 1
+          fi
+          echo "MUSICX_VERSION=$version" >> "$GITHUB_ENV"
+
+      - run: cargo test --locked
+
+      - name: Build
+        env:
+          MUSICX_QR_CLIENT_ID: ${{ secrets.MUSICX_QR_CLIENT_ID }}
+          MUSICX_QR_CLIENT_SECRET: ${{ secrets.MUSICX_QR_CLIENT_SECRET }}
+        run: |
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+          ./build-macos.sh release
+          ditto -c -k --keepParent "target/release/MusicX+.app" "$FILE"
+
+      - uses: actions/upload-artifact@v7
+        if: github.ref_type == 'tag'
+        with:
+          name: app
+          path: client-rust/${{ env.FILE }}
+          if-no-files-found: error
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: app
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          {
+            echo "Распакуйте \`$FILE\` и перенесите MusicX+ в «Программы». Установленное приложение обновится само через настройки."
+            echo "Приложение не подписано сертификатом Apple. Первый запуск разрешите в «Системных настройках», раздел «Конфиденциальность и безопасность»."
+            echo "Звука в версии для Mac пока нет."
+            if previous=$(git describe --tags --abbrev=0 --match 'macos-v*' "$TAG^" 2>/dev/null); then
+              echo; echo "Изменения:"
+              git log --no-merges --format='- %s' "$previous..$TAG" -- client-rust
+            fi
+          } > notes.md
+          # The mark "Latest" belongs to the Windows client.
+          gh release create "$TAG" "$FILE" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "MusicX+ ${TAG#macos-v} для macOS" --notes-file notes.md --latest=false
