@@ -85,14 +85,18 @@ fn qr_credentials(id: Option<String>, secret: Option<String>) -> Result<(String,
     Ok((id.to_string(), secret))
 }
 
+// The public keys of the VK app that MusicX and Music-M also sign in with.
+const QR_CLIENT_ID: &str = "2274003";
+const QR_CLIENT_SECRET: &str = "hHbZxrka2uZ6jB1inYsH";
+
 pub(crate) fn qr_keys() -> Result<(String, String), Error> {
     qr_credentials(
         std::env::var("MUSICX_QR_CLIENT_ID")
             .ok()
-            .or(option_env!("MUSICX_QR_CLIENT_ID").map(String::from)),
+            .or(Some(QR_CLIENT_ID.into())),
         std::env::var("MUSICX_QR_CLIENT_SECRET")
             .ok()
-            .or(option_env!("MUSICX_QR_CLIENT_SECRET").map(String::from)),
+            .or(Some(QR_CLIENT_SECRET.into())),
     )
 }
 
