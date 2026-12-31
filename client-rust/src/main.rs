@@ -38,6 +38,7 @@ mod search;
 mod thumbbar;
 #[cfg(windows)]
 mod tray;
+mod update;
 #[cfg(target_os = "macos")]
 use macos::titlebar;
 
@@ -203,12 +204,8 @@ fn titlebar(
                 .items_center()
                 .justify_end()
                 .when(version, |d| {
-                    d.pr(px(8.)).child(
-                        div()
-                            .text_size(px(12.))
-                            .opacity(0.3)
-                            .child(env!("CARGO_PKG_VERSION")),
-                    )
+                    d.pr(px(8.))
+                        .child(div().text_size(px(12.)).opacity(0.3).child(update::VERSION))
                 }),
         )
         .children(account)
@@ -1187,7 +1184,7 @@ impl Render for Login {
 
 fn main() {
     #[cfg(windows)]
-    if !instance::claim() {
+    if !instance::claim(update::just_updated()) {
         // Autostart does not open a window that is already in the tray.
         if !autostart::starts_in_tray() {
             instance::show_running();
@@ -1195,6 +1192,7 @@ fn main() {
         return;
     }
     media_cache::init();
+    update::clean();
     let app = gpui_platform::application();
     #[cfg(target_os = "macos")]
     app.on_reopen(macos::show);
@@ -1319,7 +1317,10 @@ fn main() {
                         .detach();
                     });
                 }
-                view.update(cx, |this, cx| this.restore(cx));
+                view.update(cx, |this, cx| {
+                    this.restore(cx);
+                    this.check_updates_at_start(cx);
+                });
                 view
             },
         )

@@ -105,7 +105,7 @@ pub fn titlebar(
                             .pr(px(8.))
                             .text_size(px(12.))
                             .opacity(0.4)
-                            .child(env!("CARGO_PKG_VERSION")),
+                            .child(crate::update::VERSION),
                     )
                 }),
         )

@@ -1,7 +1,10 @@
-use std::sync::OnceLock;
+use std::{
+    sync::OnceLock,
+    time::{Duration, Instant},
+};
 use windows::{
     Win32::{
-        Foundation::{ERROR_ALREADY_EXISTS, GetLastError, LPARAM, WPARAM},
+        Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, LPARAM, WPARAM},
         System::Threading::CreateMutexW,
         UI::WindowsAndMessaging::{
             ASFW_ANY, AllowSetForegroundWindow, HWND_BROADCAST, PostMessageW,
@@ -17,12 +20,26 @@ pub fn show_message() -> u32 {
     *ID.get_or_init(|| unsafe { RegisterWindowMessageW(w!("Liis17.MusicXPlus.Show")) })
 }
 
-// Return false if another copy already runs for this user.
-pub fn claim() -> bool {
-    unsafe {
-        // Windows releases the name when the process ends, even after a crash.
-        let mutex = CreateMutexW(None, false, w!(r"Local\Liis17.MusicXPlus"));
-        mutex.is_err() || GetLastError() != ERROR_ALREADY_EXISTS
+// Return false if another copy already runs for this user. After an update the previous
+// version gets time to close.
+pub fn claim(wait: bool) -> bool {
+    let start = Instant::now();
+    loop {
+        unsafe {
+            // Windows releases the name when the process ends, even after a crash.
+            let Ok(mutex) = CreateMutexW(None, false, w!(r"Local\Liis17.MusicXPlus")) else {
+                return true;
+            };
+            if GetLastError() != ERROR_ALREADY_EXISTS {
+                return true;
+            }
+            // An open handle would keep the name taken.
+            let _ = CloseHandle(mutex);
+        }
+        if !wait || start.elapsed() > Duration::from_secs(15) {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(100));
     }
 }
 

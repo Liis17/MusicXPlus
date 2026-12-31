@@ -37,6 +37,8 @@ mod player_ui;
 mod queue_panel;
 #[path = "restriction.rs"]
 mod restriction;
+#[path = "update_ui.rs"]
+mod update_ui;
 use dialog::Confirm;
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
@@ -162,6 +164,7 @@ pub struct Desktop {
     equalizer: Transition,
     small_window: bool,
     account_menu: bool,
+    updates: update_ui::Updates,
     prefs: Preferences,
     pending_save: Option<gpui::Task<()>>,
     account: u64,
@@ -870,6 +873,11 @@ impl Desktop {
                             a.desktop.account_menu = false;
                             cx.notify();
                         }))
+                        .children(self.update_item(t, s, cx).map(|item| {
+                            div()
+                                .child(item)
+                                .child(div().h(px(1.)).mx(px(-4.)).my(px(4.)).bg(t.edge))
+                        }))
                         .child(page(
                             "account-profile",
                             s.profile,
@@ -1389,18 +1397,19 @@ impl Desktop {
                 ),
             ],
         ));
+        // Keep it last: the avatar menu scrolls to the end of the page.
+        let hint = self.update_hint(s);
+        rows.extend(section(
+            s.update,
+            vec![(
+                found(&[s.update_row, hint]),
+                row("\u{e895}", s.update_row, Some(hint)).child(self.update_controls(t, s, cx)),
+            )],
+        ));
         body(
             stack
                 .when(rows.is_empty(), |d| d.child(nothing()))
-                .children(rows)
-                .when(query.is_empty(), |d| {
-                    d.child(
-                        div()
-                            .mt(px(16.))
-                            .text_color(t.muted)
-                            .child(concat!("MusicX+  ", env!("CARGO_PKG_VERSION"))),
-                    )
-                }),
+                .children(rows),
             cx,
         )
     }

@@ -256,7 +256,7 @@ pub fn verify_profile(
     lang: &str,
 ) -> Result<VerifiedProfile, Error> {
     let client = Client::builder()
-        .user_agent(concat!("MusicX+/", env!("CARGO_PKG_VERSION"), " (Windows)"))
+        .user_agent(concat!("MusicX+/", env!("MUSICX_VERSION"), " (Windows)"))
         .timeout(Duration::from_secs(12))
         .no_proxy()
         .redirect(Policy::none())
